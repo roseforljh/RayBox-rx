@@ -93,24 +93,37 @@ func pdSessionIDExcerpt(id string) []byte {
 	return []byte(id[:pdSessionIDExcerptLen])
 }
 
+// 写入转空闲后单次补发极小填充帧的等待时间，用于即时冲刷阿里云 ESA 等边缘层的尾部聚合缓冲。
+var pdTailFlushDelay = 60 * time.Millisecond
+
 type packetDownWriter struct {
-	mu        sync.Mutex
-	writer    io.Writer
-	sessionID string
-	config    *PacketDownConfig
-	seq       uint64
-	lastWrite time.Time
-	err       error
-	closed    bool
-	stopOnce  sync.Once
-	closeOnce sync.Once
-	closeErr  error
-	stop      chan struct{}
-	done      chan struct{}
+	mu               sync.Mutex
+	writer           io.Writer
+	sessionID        string
+	config           *PacketDownConfig
+	seq              uint64
+	lastWrite        time.Time
+	pendingTailFlush bool
+	err              error
+	closed           bool
+	stopOnce         sync.Once
+	closeOnce        sync.Once
+	closeErr         error
+	stop             chan struct{}
+	tailFlush        chan struct{}
+	done             chan struct{}
 }
 
 func newPacketDownWriter(w io.Writer, sessionID string, config *PacketDownConfig) *packetDownWriter {
-	d := &packetDownWriter{writer: w, sessionID: sessionID, config: config, lastWrite: time.Now(), stop: make(chan struct{}), done: make(chan struct{})}
+	d := &packetDownWriter{
+		writer:    w,
+		sessionID: sessionID,
+		config:    config,
+		lastWrite: time.Now(),
+		stop:      make(chan struct{}),
+		tailFlush: make(chan struct{}, 1),
+		done:      make(chan struct{}),
+	}
 	if config.GetKeepAlive() {
 		go d.keepAliveLoop()
 	} else {
@@ -149,46 +162,108 @@ func (d *packetDownWriter) Write(b []byte) (int, error) {
 		written += n
 		b = b[n:]
 	}
+	if written > 0 {
+		d.pendingTailFlush = true
+		select {
+		case d.tailFlush <- struct{}{}:
+		default:
+		}
+	}
 	return written, nil
+}
+
+func (d *packetDownWriter) writePaddingLocked() error {
+	padding, ok := randStringFromCharset(int(d.config.GetNormalizedKeepAliveLength().rand()), charsetBase62)
+	if !ok {
+		return errors.New("failed to generate packet-down padding")
+	}
+	return d.frame(pdTypePadding, []byte(padding))
 }
 
 func (d *packetDownWriter) keepAliveLoop() {
 	defer close(d.done)
-	for {
-		period := time.Duration(d.config.GetNormalizedKeepAlivePeriod().rand()) * time.Second
-		timer := time.NewTimer(period)
-		select {
-		case <-d.stop:
-			timer.Stop()
-			return
-		case <-timer.C:
+	period := time.Duration(d.config.GetNormalizedKeepAlivePeriod().rand()) * time.Second
+	keepAliveTimer := time.NewTimer(period)
+	defer keepAliveTimer.Stop()
+	var tailTimer *time.Timer
+	var tailCh <-chan time.Time
+	defer func() {
+		if tailTimer != nil {
+			tailTimer.Stop()
 		}
-		d.mu.Lock()
-		select {
-		case <-d.stop:
-			d.mu.Unlock()
-			return
-		default:
-		}
-		if d.closed || d.err != nil {
-			d.mu.Unlock()
-			return
-		}
-		if time.Since(d.lastWrite) >= period {
-			padding, ok := randStringFromCharset(int(d.config.GetNormalizedKeepAliveLength().rand()), charsetBase62)
-			var err error
-			if !ok {
-				err = errors.New("failed to generate packet-down padding")
-			} else {
-				err = d.frame(pdTypePadding, []byte(padding))
+	}()
+	resetTail := func(wait time.Duration) {
+		if tailTimer == nil {
+			tailTimer = time.NewTimer(wait)
+		} else {
+			if !tailTimer.Stop() {
+				select {
+				case <-tailTimer.C:
+				default:
+				}
 			}
-			if err != nil {
-				d.err = err
+			tailTimer.Reset(wait)
+		}
+		tailCh = tailTimer.C
+	}
+	for {
+		select {
+		case <-d.stop:
+			return
+		case <-d.tailFlush:
+			if pdTailFlushDelay > 0 {
+				resetTail(pdTailFlushDelay)
+			}
+		case <-tailCh:
+			tailCh = nil
+			d.mu.Lock()
+			select {
+			case <-d.stop:
+				d.mu.Unlock()
+				return
+			default:
+			}
+			if d.closed || d.err != nil {
 				d.mu.Unlock()
 				return
 			}
+			if d.pendingTailFlush {
+				if rem := pdTailFlushDelay - time.Since(d.lastWrite); rem > 0 {
+					resetTail(rem)
+				} else {
+					d.pendingTailFlush = false
+					if err := d.writePaddingLocked(); err != nil {
+						d.err = err
+						d.mu.Unlock()
+						return
+					}
+				}
+			}
+			d.mu.Unlock()
+		case <-keepAliveTimer.C:
+			d.mu.Lock()
+			select {
+			case <-d.stop:
+				d.mu.Unlock()
+				return
+			default:
+			}
+			if d.closed || d.err != nil {
+				d.mu.Unlock()
+				return
+			}
+			if time.Since(d.lastWrite) >= period {
+				d.pendingTailFlush = false
+				if err := d.writePaddingLocked(); err != nil {
+					d.err = err
+					d.mu.Unlock()
+					return
+				}
+			}
+			d.mu.Unlock()
+			period = time.Duration(d.config.GetNormalizedKeepAlivePeriod().rand()) * time.Second
+			keepAliveTimer.Reset(period)
 		}
-		d.mu.Unlock()
 	}
 }
 

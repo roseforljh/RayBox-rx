@@ -307,3 +307,63 @@ func TestPacketDownHTTPCompatibilityAndIdle(t *testing.T) {
 		})
 	}
 }
+
+type pdSyncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *pdSyncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *pdSyncBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...)
+}
+
+// 验证写入转空闲后仅单次补发尾部填充帧，长空闲期间不会在 keepAlivePeriod 前重复发送。
+func TestPacketDownTailFlushOnceAfterBurst(t *testing.T) {
+	oldDelay := pdTailFlushDelay
+	pdTailFlushDelay = 30 * time.Millisecond
+	t.Cleanup(func() { pdTailFlushDelay = oldDelay })
+
+	wire := &pdSyncBuffer{}
+	w := newPacketDownWriter(wire, "abcdefgh", &PacketDownConfig{
+		KeepAlive:       true,
+		KeepAlivePeriod: &RangeConfig{From: 60, To: 60},
+		KeepAliveLength: &RangeConfig{From: 24, To: 24},
+	})
+	defer w.Close()
+	if _, err := w.Write([]byte("chunk1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("chunk2")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	w.Stop()
+
+	r := bufio.NewReader(bytes.NewReader(wire.Bytes()))
+	var dataCount, padCount int
+	for {
+		f, err := pdReadFrame(r)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.typ == pdTypeData {
+			dataCount++
+		} else if f.typ == pdTypePadding {
+			padCount++
+		}
+	}
+	if dataCount != 2 || padCount != 1 {
+		t.Fatalf("expected 2 data frames and 1 tail-flush padding frame, got data=%d pad=%d", dataCount, padCount)
+	}
+}

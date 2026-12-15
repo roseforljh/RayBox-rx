@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 
+	"github.com/roseforljh/RayBox-rx/internal/protocol/common/signal/done"
 	xnet "github.com/roseforljh/RayBox-rx/internal/protocol/common/net"
 	"github.com/roseforljh/RayBox-rx/internal/protocol/common/protocol/tls/cert"
 	"github.com/roseforljh/RayBox-rx/internal/protocol/testing/servers/tcp"
@@ -332,5 +334,111 @@ func TestActiveSilentGETSurvivesIdleAndPing(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	if err != nil || string(body) != "hello" {
 		t.Fatalf("live XHTTP stream was cut: %q, %v", body, err)
+	}
+}
+
+type recordWriteConn struct {
+	net.Conn
+	mu     sync.Mutex
+	writes [][]byte
+}
+
+func (c *recordWriteConn) Write(b []byte) (int, error) {
+	cp := append([]byte(nil), b...)
+	c.mu.Lock()
+	c.writes = append(c.writes, cp)
+	c.mu.Unlock()
+	return c.Conn.Write(b)
+}
+
+type recordListener struct {
+	net.Listener
+	mu    sync.Mutex
+	conns []*recordWriteConn
+}
+
+func (l *recordListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	rc := &recordWriteConn{Conn: c}
+	l.mu.Lock()
+	l.conns = append(l.conns, rc)
+	l.mu.Unlock()
+	return rc, nil
+}
+
+// 验证 HTTP/1.1 下行大块写入不会跨 4096B 缓冲区截断 chunk，HTTP/2 保持直写。
+func TestHTTP1DownlinkChunksStayAtomic(t *testing.T) {
+	if http1MaxChunkWrite(2) != 0 || http1MaxChunkWrite(1) != maxHTTP1ChunkWrite {
+		t.Fatalf("unexpected maxChunk: h1=%d h2=%d", http1MaxChunkWrite(1), http1MaxChunkWrite(2))
+	}
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl := &recordListener{Listener: rawLn}
+	payload := bytes.Repeat([]byte("A"), 16384)
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			sc := &httpServerConn{
+				Instance:       done.New(),
+				Reader:         r.Body,
+				ResponseWriter: w,
+				maxChunk:       http1MaxChunkWrite(r.ProtoMajor),
+			}
+			if _, err := sc.Write(payload); err != nil {
+				t.Errorf("httpServerConn.Write failed: %v", err)
+			}
+		}),
+	}
+	go srv.Serve(rl)
+	t.Cleanup(func() { srv.Close() })
+
+	tr := &http.Transport{ForceAttemptHTTP2: false}
+	t.Cleanup(tr.CloseIdleConnections)
+	resp, err := (&http.Client{Transport: tr}).Get("http://" + rawLn.Addr().String() + "/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("body mismatch: len=%d err=%v", len(got), err)
+	}
+
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if len(rl.conns) != 1 {
+		t.Fatalf("expected 1 server conn, got %d", len(rl.conns))
+	}
+	rc := rl.conns[0]
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	// 第 1 次写入为响应头，最后 1 次为结束块 0\r\n\r\n；中间每次写入必须是完整 HTTP/1.1 chunk。
+	bodyWrites := 0
+	for _, w := range rc.writes {
+		if bytes.HasPrefix(w, []byte("HTTP/1.1 ")) || bytes.Equal(w, []byte("0\r\n\r\n")) {
+			continue
+		}
+		if len(w) > 4096 {
+			t.Fatalf("HTTP/1.1 chunk write exceeded 4096B: %d", len(w))
+		}
+		nl := bytes.Index(w, []byte("\r\n"))
+		if nl <= 0 {
+			t.Fatalf("split/non-chunk write: %q", w[:min(len(w), 32)])
+		}
+		sz, err := strconv.ParseInt(string(w[:nl]), 16, 64)
+		if err != nil || int64(len(w)) != int64(nl+2)+sz+2 || !bytes.HasSuffix(w, []byte("\r\n")) {
+			t.Fatalf("mid-chunk split detected: header=%q total=%d expected=%d", w[:nl], len(w), int64(nl+2)+sz+2)
+		}
+		bodyWrites++
+	}
+	if bodyWrites < 4 {
+		t.Fatalf("expected >=4 atomic chunk writes for 16384B, got %d", bodyWrites)
 	}
 }

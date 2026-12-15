@@ -418,6 +418,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 			Instance:       done.New(),
 			Reader:         request.Body,
 			ResponseWriter: writer,
+			maxChunk:       http1MaxChunkWrite(request.ProtoMajor),
 		}
 		var downlinkWriter io.WriteCloser = httpSC
 		if usePacketDown {
@@ -454,11 +455,23 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 	}
 }
 
+// HTTP/1.1 回源下，单次写入限制在 4080 字节以内（5B 块头 + 4080B + 2B CRLF = 4087B <= Go net/http 4096B bufio.Writer），
+// 确保每次 Flush 发出完整 HTTP/1.1 chunk 的单个 TLS 记录，避免 Yandex CDN Nginx 边缘在跨记录半块处卡死长连接尾部。
+const maxHTTP1ChunkWrite = 4080
+
+func http1MaxChunkWrite(protoMajor int) int {
+	if protoMajor == 1 {
+		return maxHTTP1ChunkWrite
+	}
+	return 0
+}
+
 type httpServerConn struct {
 	sync.Mutex
 	*done.Instance
 	io.Reader // no need to Close request.Body
 	http.ResponseWriter
+	maxChunk int
 }
 
 func (c *httpServerConn) Write(b []byte) (int, error) {
@@ -467,11 +480,25 @@ func (c *httpServerConn) Write(b []byte) (int, error) {
 	if c.Done() {
 		return 0, io.ErrClosedPipe
 	}
-	n, err := c.ResponseWriter.Write(b)
-	if err == nil {
-		c.ResponseWriter.(http.Flusher).Flush()
+	if c.maxChunk <= 0 || len(b) <= c.maxChunk {
+		n, err := c.ResponseWriter.Write(b)
+		if err == nil {
+			c.ResponseWriter.(http.Flusher).Flush()
+		}
+		return n, err
 	}
-	return n, err
+	written := 0
+	for len(b) > 0 {
+		chunk := b[:min(len(b), c.maxChunk)]
+		n, err := c.ResponseWriter.Write(chunk)
+		written += n
+		if err != nil {
+			return written, err
+		}
+		c.ResponseWriter.(http.Flusher).Flush()
+		b = b[n:]
+	}
+	return written, nil
 }
 
 func (c *httpServerConn) SetWriteDeadline(deadline time.Time) error {
