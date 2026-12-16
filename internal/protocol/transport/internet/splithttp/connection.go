@@ -14,6 +14,8 @@ type splitConn struct {
 	onClose    func()
 }
 
+func (c *splitConn) StreamConn() {}
+
 func (c *splitConn) Write(b []byte) (int, error) {
 	return c.writer.Write(b)
 }

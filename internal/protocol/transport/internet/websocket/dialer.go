@@ -99,7 +99,7 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 						return nil, err
 					}
 				}
-				return cn, nil
+				return internet.NewFullRecordConn(cn), nil
 			}
 		}
 	}

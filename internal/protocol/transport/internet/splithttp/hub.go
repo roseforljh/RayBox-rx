@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/bits"
 	"net/http"
 	"runtime"
 	"slices"
@@ -455,9 +456,21 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 	}
 }
 
-// HTTP/1.1 回源下，单次写入限制在 4080 字节以内（5B 块头 + 4080B + 2B CRLF = 4087B <= Go net/http 4096B bufio.Writer），
-// 确保每次 Flush 发出完整 HTTP/1.1 chunk 的单个 TLS 记录，避免 Yandex CDN Nginx 边缘在跨记录半块处卡死长连接尾部。
-const maxHTTP1ChunkWrite = 4080
+// Yandex 回源不能跨 TLS 记录拆块。ff9\r\n + 4089B + \r\n 恰好填满 net/http 的 4096B 缓冲区。
+const maxHTTP1ChunkWrite = 4096 - 7
+
+// Fill the remainder after a short chunk without delaying Flush. A chunk has
+// four CR/LF bytes plus one to three hex digits. Four such groups fit a record.
+func http1ChunkRoom(left int) int {
+	switch {
+	case left >= 263:
+		return left - 7
+	case left >= 22:
+		return min(left-6, 255)
+	default:
+		return min(left-5, 15)
+	}
+}
 
 func http1MaxChunkWrite(protoMajor int) int {
 	if protoMajor == 1 {
@@ -471,7 +484,9 @@ type httpServerConn struct {
 	*done.Instance
 	io.Reader // no need to Close request.Body
 	http.ResponseWriter
-	maxChunk int
+	closeOnce sync.Once
+	maxChunk  int
+	chunkLeft int
 }
 
 func (c *httpServerConn) Write(b []byte) (int, error) {
@@ -480,25 +495,32 @@ func (c *httpServerConn) Write(b []byte) (int, error) {
 	if c.Done() {
 		return 0, io.ErrClosedPipe
 	}
-	if c.maxChunk <= 0 || len(b) <= c.maxChunk {
-		n, err := c.ResponseWriter.Write(b)
-		if err == nil {
-			c.ResponseWriter.(http.Flusher).Flush()
-		}
-		return n, err
-	}
 	written := 0
-	for len(b) > 0 {
-		chunk := b[:min(len(b), c.maxChunk)]
+	for {
+		chunk := b
+		if c.maxChunk > 0 && len(b) > 0 {
+			if c.chunkLeft < 6 {
+				c.chunkLeft = c.maxChunk + 7
+			}
+			chunk = b[:min(len(b), http1ChunkRoom(c.chunkLeft))]
+			c.chunkLeft -= len(chunk) + 4 + (bits.Len(uint(len(chunk)))+3)/4
+		}
 		n, err := c.ResponseWriter.Write(chunk)
 		written += n
 		if err != nil {
 			return written, err
 		}
-		c.ResponseWriter.(http.Flusher).Flush()
+		if n != len(chunk) {
+			return written, io.ErrShortWrite
+		}
+		if err := http.NewResponseController(c.ResponseWriter).Flush(); err != nil {
+			return written, err
+		}
+		if n == len(b) {
+			return written, nil
+		}
 		b = b[n:]
 	}
-	return written, nil
 }
 
 func (c *httpServerConn) SetWriteDeadline(deadline time.Time) error {
@@ -506,13 +528,17 @@ func (c *httpServerConn) SetWriteDeadline(deadline time.Time) error {
 }
 
 func (c *httpServerConn) Close() error {
-	if !c.TryLock() {
-		// A Write is stuck on a peer that stopped reading; fail it instead of waiting forever.
-		_ = c.SetWriteDeadline(time.Now())
-		c.Lock()
-	}
-	defer c.Unlock()
-	return c.Instance.Close()
+	// The handler and the proxy both close this stream. A second Close must
+	// not mistake the first for a blocked write and expire the HTTP trailer.
+	c.closeOnce.Do(func() {
+		if !c.TryLock() {
+			_ = c.SetWriteDeadline(time.Now())
+			c.Lock()
+		}
+		defer c.Unlock()
+		c.Instance.Close()
+	})
+	return nil
 }
 
 type Listener struct {
@@ -640,13 +666,17 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 
 	// tcp/unix (h1/h2)
 	if l.listener != nil {
-		if config := tls.ConfigFromStreamSettings(streamSettings); config != nil {
-			if tlsConfig := config.GetTLSConfig(); tlsConfig != nil {
-				l.listener = gotls.NewListener(l.listener, tlsConfig)
-			}
+		hasTLS := tls.ConfigFromStreamSettings(streamSettings) != nil
+		realityConfig := reality.ConfigFromStreamSettings(streamSettings)
+		if hasTLS {
+			l.listener = gotls.NewListener(l.listener, tlsConfig)
 		}
-		if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
-			l.listener = goreality.NewListener(l.listener, config.GetREALITYConfig())
+		if realityConfig != nil {
+			l.listener = goreality.NewListener(l.listener, realityConfig.GetREALITYConfig())
+		}
+		// RX needs complete records before the 16 KiB cutoff.
+		if !l.config.GetRx().GetEnabled() && (hasTLS || realityConfig != nil) {
+			l.listener = internet.FullRecordListener{Listener: l.listener, XHTTP: true}
 		}
 
 		handler.localAddr = l.listener.Addr()
@@ -664,6 +694,7 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 		// server can handle both plaintext HTTP/1.1 and h2c
 		protocols := new(http.Protocols)
 		protocols.SetHTTP1(true)
+		protocols.SetHTTP2(true)
 		protocols.SetUnencryptedHTTP2(true)
 		l.server = http.Server{
 			Handler:           handler,

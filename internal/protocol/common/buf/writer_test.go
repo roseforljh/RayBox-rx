@@ -31,6 +31,37 @@ func TestWriter(t *testing.T) {
 	}
 }
 
+type writeSizes struct {
+	bytes.Buffer
+	sizes []int
+}
+
+func (w *writeSizes) Write(b []byte) (int, error) {
+	w.sizes = append(w.sizes, len(b))
+	return w.Buffer.Write(b)
+}
+
+func (w *writeSizes) StreamConn() {}
+
+func TestBytesWriterJoinsBuffers(t *testing.T) {
+	var mb MultiBuffer
+	var expected []byte
+	for _, n := range []int32{Size, 100, Size, Size} {
+		b := New()
+		common.Must2(b.ReadFullFrom(rand.Reader, n))
+		expected = append(expected, b.Bytes()...)
+		mb = append(mb, b)
+	}
+	w := &writeSizes{}
+	common.Must(NewWriter(w).WriteMultiBuffer(mb))
+	if r := cmp.Diff([]int{16384, 8292}, w.sizes); r != "" {
+		t.Error(r)
+	}
+	if !bytes.Equal(expected, w.Bytes()) {
+		t.Error("joined bytes differ")
+	}
+}
+
 func TestBytesWriterReadFrom(t *testing.T) {
 	const size = 50000
 	pReader, pWriter := pipe.New(pipe.WithSizeLimit(size))

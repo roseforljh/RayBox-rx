@@ -51,11 +51,11 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	mb = buf.Compact(mb)
-	mb, err := buf.WriteMultiBuffer(c, mb)
-	buf.ReleaseMulti(mb)
-	return err
+	defer buf.ReleaseMulti(mb)
+	return buf.WriteJoined(c, mb, nil)
 }
+
+func (c *Conn) StreamConn() {}
 
 func (c *Conn) HandshakeContextServerName(ctx context.Context) string {
 	if err := c.HandshakeContext(ctx); err != nil {
@@ -88,12 +88,15 @@ type UConn struct {
 
 var _ Interface = (*UConn)(nil)
 
+func (c *UConn) StreamConn() {}
+
 func (c *UConn) SuppressCloseNotify() {
 	c.suppressCloseNotify.Store(true)
 }
 
+// Chrome closes with a bare TCP FIN; other fingerprints keep the normal TLS close.
 func (c *UConn) Close() error {
-	if c.suppressCloseNotify.Load() {
+	if c.suppressCloseNotify.Load() || c.ClientHelloID.Client == utls.HelloChrome_Auto.Client {
 		return c.Conn.NetConn().Close()
 	}
 	timer := time.AfterFunc(tlsCloseTimeout, func() {
@@ -239,6 +242,7 @@ func copyConfig(c *tls.Config) *utls.Config {
 		MinVersion:                     c.MinVersion,
 		MaxVersion:                     c.MaxVersion,
 		CurvePreferences:               curvePreferences,
+		DynamicRecordSizingDisabled:    c.DynamicRecordSizingDisabled,
 	}
 	if c.GetClientCertificate != nil {
 		config.GetClientCertificate = func(info *utls.CertificateRequestInfo) (*utls.Certificate, error) {

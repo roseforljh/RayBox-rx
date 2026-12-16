@@ -155,7 +155,15 @@ func NewPacketReader(reader io.Reader) Reader {
 	}
 }
 
+// StreamConn marks a byte-stream connection that is not a socket (TLS, REALITY, XHTTP, VLESS Encryption).
+// NewWriter would otherwise treat it as a packet connection and write every buffer on its own,
+// and each such Write becomes a fixed 8 KiB TLS record.
+type StreamConn interface{ StreamConn() }
+
 func isPacketWriter(writer io.Writer) bool {
+	if _, ok := writer.(StreamConn); ok {
+		return false
+	}
 	if _, ok := writer.(net.PacketConn); ok {
 		return true
 	}

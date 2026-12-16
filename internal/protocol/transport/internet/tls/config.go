@@ -399,9 +399,10 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 
 	if c == nil {
 		return &tls.Config{
-			ClientSessionCache:     globalSessionCache,
-			RootCAs:                root,
-			SessionTicketsDisabled: true,
+			ClientSessionCache:          globalSessionCache,
+			RootCAs:                     root,
+			SessionTicketsDisabled:      true,
+			DynamicRecordSizingDisabled: true,
 		}
 	}
 
@@ -411,12 +412,13 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 		PinnedPeerCertSha256: c.PinnedPeerCertSha256,
 	}
 	config := &tls.Config{
-		Rand:                   randCarrier,
-		ClientSessionCache:     globalSessionCache,
-		RootCAs:                root,
-		NextProtos:             slices.Clone(c.NextProtocol),
-		SessionTicketsDisabled: !c.EnableSessionResumption,
-		VerifyPeerCertificate:  randCarrier.verifyPeerCert,
+		Rand:                        randCarrier,
+		ClientSessionCache:          globalSessionCache,
+		RootCAs:                     root,
+		NextProtos:                  slices.Clone(c.NextProtocol),
+		SessionTicketsDisabled:      !c.EnableSessionResumption,
+		DynamicRecordSizingDisabled: true,
+		VerifyPeerCertificate:       randCarrier.verifyPeerCert,
 	}
 	randCarrier.Config = config
 	if len(c.VerifyPeerCertByName) > 0 {

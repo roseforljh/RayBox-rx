@@ -44,6 +44,8 @@ func (c *Conn) SuppressCloseNotify() {
 	c.suppressCloseNotify.Store(true)
 }
 
+func (c *Conn) StreamConn() {}
+
 func (c *Conn) Close() error {
 	if c.suppressCloseNotify.Load() {
 		return c.Conn.NetConn().Close()
@@ -76,12 +78,15 @@ type UConn struct {
 	suppressCloseNotify atomic.Bool
 }
 
+func (c *UConn) StreamConn() {}
+
 func (c *UConn) SuppressCloseNotify() {
 	c.suppressCloseNotify.Store(true)
 }
 
+// Chrome closes with a bare TCP FIN; other fingerprints keep the normal TLS close.
 func (c *UConn) Close() error {
-	if c.suppressCloseNotify.Load() {
+	if c.suppressCloseNotify.Load() || c.ClientHelloID.Client == utls.HelloChrome_Auto.Client {
 		return c.NetConn().Close()
 	}
 	return c.UConn.Close()
@@ -145,11 +150,12 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		Config: config,
 	}
 	utlsConfig := &utls.Config{
-		VerifyPeerCertificate:  uConn.VerifyPeerCertificate,
-		ServerName:             config.ServerName,
-		InsecureSkipVerify:     true,
-		SessionTicketsDisabled: true,
-		KeyLogWriter:           KeyLogWriterFromConfig(config),
+		VerifyPeerCertificate:       uConn.VerifyPeerCertificate,
+		ServerName:                  config.ServerName,
+		InsecureSkipVerify:          true,
+		SessionTicketsDisabled:      true,
+		DynamicRecordSizingDisabled: true,
+		KeyLogWriter:                KeyLogWriterFromConfig(config),
 	}
 	if utlsConfig.ServerName == "" {
 		utlsConfig.ServerName = dest.Address.String()

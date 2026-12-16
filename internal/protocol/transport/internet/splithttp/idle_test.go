@@ -378,8 +378,9 @@ func TestHTTP1DownlinkChunksStayAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rl := &recordListener{Listener: rawLn}
-	payload := bytes.Repeat([]byte("A"), 16384)
+	records := &recordListener{Listener: rawLn}
+	rl := &recordListener{Listener: internet.FullRecordListener{Listener: records, XHTTP: true}}
+	payload := bytes.Repeat([]byte("A"), 16*16384+137)
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Accel-Buffering", "no")
@@ -391,8 +392,13 @@ func TestHTTP1DownlinkChunksStayAtomic(t *testing.T) {
 				ResponseWriter: w,
 				maxChunk:       http1MaxChunkWrite(r.ProtoMajor),
 			}
-			if _, err := sc.Write(payload); err != nil {
-				t.Errorf("httpServerConn.Write failed: %v", err)
+			for b := payload; len(b) > 0; {
+				n, err := sc.Write(b[:min(len(b), 16384)])
+				if err != nil {
+					t.Errorf("httpServerConn.Write failed: %v", err)
+					return
+				}
+				b = b[n:]
 			}
 		}),
 	}
@@ -439,6 +445,30 @@ func TestHTTP1DownlinkChunksStayAtomic(t *testing.T) {
 		bodyWrites++
 	}
 	if bodyWrites < 4 {
-		t.Fatalf("expected >=4 atomic chunk writes for 16384B, got %d", bodyWrites)
+		t.Fatalf("expected >=4 atomic chunk writes, got %d", bodyWrites)
+	}
+	// Each TLS write must end at a net/http write boundary, even after a
+	// short chunk. A continuous body should also produce full records.
+	records.mu.Lock()
+	wire := records.conns[0]
+	records.mu.Unlock()
+	wire.mu.Lock()
+	defer wire.mu.Unlock()
+	chunks := rc.writes
+	full := 0
+	for _, record := range wire.writes {
+		if len(record) == 16384 {
+			full++
+		}
+		for len(record) != 0 {
+			if len(chunks) == 0 || !bytes.HasPrefix(record, chunks[0]) {
+				t.Fatal("TLS write split a chunk")
+			}
+			record = record[len(chunks[0]):]
+			chunks = chunks[1:]
+		}
+	}
+	if full == 0 || len(chunks) != 0 {
+		t.Fatalf("full records: %d, unsent chunks: %d", full, len(chunks))
 	}
 }

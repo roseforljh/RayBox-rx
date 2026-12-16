@@ -20,7 +20,7 @@ import (
 
 var OutBytesPool = sync.Pool{
 	New: func() any {
-		return make([]byte, 5+8192+16)
+		return make([]byte, 2*(5+8192+16))
 	},
 }
 
@@ -44,6 +44,8 @@ func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
 	}
 }
 
+func (c *CommonConn) StreamConn() {}
+
 func (c *CommonConn) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
@@ -51,26 +53,29 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 	outBytes := OutBytesPool.Get().([]byte)
 	defer OutBytesPool.Put(outBytes)
 	for n := 0; n < len(b); {
-		b := b[n:]
-		if len(b) > 8192 {
-			b = b[:8192] // for avoiding another copy() in peer's Read()
-		}
-		n += len(b)
-		headerAndData := outBytes[:5+len(b)+16]
-		EncodeHeader(headerAndData, len(b)+16)
-		max := false
-		if bytes.Equal(c.AEAD.Nonce[:], MaxNonce) {
-			max = true
-		}
-		c.AEAD.Seal(headerAndData[:5], nil, b, headerAndData[:5])
-		if max {
-			c.AEAD = NewAEAD(headerAndData, c.UnitedKey, c.UseAES)
+		// Pack up to two records per Write so the outer TLS record is not cut at every 8 KiB.
+		out := outBytes[:0]
+		for n < len(b) && len(out)+5+8192+16 <= cap(outBytes) {
+			data := b[n:min(len(b), n+8192)] // for avoiding another copy() in peer's Read()
+			n += len(data)
+			l := len(out)
+			out = out[:l+5+len(data)+16]
+			headerAndData := out[l:]
+			EncodeHeader(headerAndData, len(data)+16)
+			max := false
+			if bytes.Equal(c.AEAD.Nonce[:], MaxNonce) {
+				max = true
+			}
+			c.AEAD.Seal(headerAndData[:5], nil, data, headerAndData[:5])
+			if max {
+				c.AEAD = NewAEAD(headerAndData, c.UnitedKey, c.UseAES)
+			}
 		}
 		if c.PreWrite != nil {
-			headerAndData = append(c.PreWrite, headerAndData...)
+			out = append(c.PreWrite, out...)
 			c.PreWrite = nil
 		}
-		if _, err := c.Conn.Write(headerAndData); err != nil {
+		if _, err := c.Conn.Write(out); err != nil {
 			return 0, err
 		}
 	}

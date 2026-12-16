@@ -351,7 +351,11 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 			panic(err)
 		}
 		h2.DialTLSContext = func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
-			return dialContext(ctxInner)
+			conn, err := dialContext(ctxInner)
+			if err != nil || transportConfig.GetRx().GetEnabled() { // RX: see the listener
+				return conn, err
+			}
+			return internet.NewH2ClientRecordConn(conn), nil
 		}
 		h2.IdleConnTimeout = net.ConnIdleTimeout
 		h2.ReadIdleTimeout = keepAlivePeriod

@@ -10,6 +10,11 @@ import (
 	"github.com/roseforljh/RayBox-rx/internal/protocol/features/stats"
 )
 
+// joinSize is the TLS maximum record plaintext; browsers and web servers fill every record to it.
+const joinSize = 16384
+
+var joinPool = sync.Pool{New: func() any { return new([joinSize]byte) }}
+
 // BufferToBytesWriter is a Writer that writes alloc.Buffer into underlying writer.
 type BufferToBytesWriter struct {
 	io.Writer
@@ -29,6 +34,11 @@ func (w *BufferToBytesWriter) WriteMultiBuffer(mb MultiBuffer) error {
 
 	if len(mb) == 1 {
 		return WriteAllBytes(w.Writer, mb[0].Bytes(), w.counter)
+	}
+
+	// Join buffers into full TLS records; sockets keep writev.
+	if _, ok := w.Writer.(StreamConn); ok {
+		return WriteJoined(w.Writer, mb, w.counter)
 	}
 
 	if cap(w.cache) < len(mb) {
@@ -62,6 +72,34 @@ func (w *BufferToBytesWriter) WriteMultiBuffer(mb MultiBuffer) error {
 		size -= int32(n)
 	}
 
+	return nil
+}
+
+// WriteJoined writes mb in chunks of one full TLS record, so a stream over TLS is not cut into
+// fixed 8 KiB records. It does not release mb.
+func WriteJoined(w io.Writer, mb MultiBuffer, counter stats.Counter) error {
+	if len(mb) == 1 {
+		return WriteAllBytes(w, mb[0].Bytes(), counter)
+	}
+	joined := joinPool.Get().(*[joinSize]byte)
+	defer joinPool.Put(joined)
+	n := 0
+	for _, b := range mb {
+		for bs := b.Bytes(); len(bs) > 0; {
+			c := copy(joined[n:], bs)
+			n += c
+			bs = bs[c:]
+			if n == joinSize {
+				if err := WriteAllBytes(w, joined[:], counter); err != nil {
+					return err
+				}
+				n = 0
+			}
+		}
+	}
+	if n > 0 {
+		return WriteAllBytes(w, joined[:n], counter)
+	}
 	return nil
 }
 
