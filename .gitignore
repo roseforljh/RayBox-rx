@@ -17,6 +17,7 @@
 *.so
 *.dylib
 *.aar
+*-sources.jar
 *.apk
 *.aab
 *.p12
