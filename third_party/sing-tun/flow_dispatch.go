@@ -28,6 +28,9 @@ const (
 
 	flowSweepInterval = 30 * time.Second
 	flowSweepLimit    = flowTableCapacity / int(flowTombstoneTimeout/flowSweepInterval)
+
+	mapShrinkThreshold = 256
+	mapShrinkRatio     = 4
 )
 
 type ForwardWriteback interface {
@@ -65,6 +68,7 @@ type forwardFlow struct {
 	finReverse  atomic.Bool
 	reported    atomic.Bool
 	closed      atomic.Bool
+	aborted     atomic.Bool
 	lastReverse atomic.Int64
 }
 
@@ -85,6 +89,7 @@ func (f *forwardFlow) close(reason FlowCloseReason) {
 }
 
 func (f *forwardFlow) CloseFlow() {
+	f.aborted.Store(true)
 	f.close(FlowCloseReset)
 }
 
@@ -117,6 +122,7 @@ type ForwardDispatcher struct {
 	access      sync.RWMutex
 
 	table        map[flowKey]*flowEntry
+	tablePeak    int
 	lastSweep    int64
 	resetPending atomic.Bool
 	ports        map[Port]*portNAT
@@ -131,6 +137,8 @@ type ForwardDispatcher struct {
 	segmentBuffers [][]byte
 	segmentSizes   []int
 	segmentUsed    int
+
+	identification atomic.Uint32
 }
 
 func addrToTCPIP(addr netip.Addr) tcpip.Address {
@@ -255,14 +263,9 @@ func (d *ForwardDispatcher) handleHit(key flowKey, entry *flowEntry, packet *for
 		}
 		return true
 	case ActionAccept:
-		if packet.protocol == uint8(header.TCPProtocolNumber) {
-			if packet.tcpFlags&header.TCPFlagRst != 0 {
-				d.removeEntry(key, entry, FlowCloseReset)
-				return false
-			}
-			if packet.tcpFlags&header.TCPFlagSyn == 0 {
-				entry.idle = tcpEstablishedTimeout
-			}
+		if packet.protocol == uint8(header.TCPProtocolNumber) && packet.tcpFlags&header.TCPFlagSyn == 0 {
+			d.removeEntry(key, entry, FlowCloseReset)
+			return false
 		}
 		entry.deadline = now + int64(entry.idle)
 		return false
@@ -307,7 +310,6 @@ func (d *ForwardDispatcher) judgeAndInstall(key flowKey, packet *forwardPacket, 
 					d.exhaustedLogAt = now
 					d.logger.Warn("port selector range exhausted, rejecting flow to ", packet.destination)
 				}
-				d.installSimple(key, ActionReject, packet.protocol, now)
 				d.stageReject(packet)
 				return true
 			}
@@ -619,6 +621,9 @@ func (d *ForwardDispatcher) Flush() {
 }
 
 func (d *ForwardDispatcher) entryExpired(entry *flowEntry, now int64) bool {
+	if entry.flow != nil && entry.flow.aborted.Load() {
+		return true
+	}
 	if now <= entry.deadline {
 		return false
 	}
@@ -655,6 +660,9 @@ func (d *ForwardDispatcher) insertEntry(key flowKey, entry *flowEntry, now int64
 		d.evictEntries(now)
 	}
 	d.table[key] = entry
+	if len(d.table) > d.tablePeak {
+		d.tablePeak = len(d.table)
+	}
 }
 
 func (d *ForwardDispatcher) evictEntries(now int64) {
@@ -689,15 +697,23 @@ func (d *ForwardDispatcher) maybeSweep(now int64) {
 	d.lastSweep = now
 	visited := 0
 	for key, entry := range d.table {
-		if entry.action == ActionFlow && entry.flow.closed.Load() {
-			d.tombstoneEntry(entry, now)
-		} else if d.entryExpired(entry, now) {
+		if d.entryExpired(entry, now) {
 			d.removeEntry(key, entry, FlowCloseTimeout)
+		} else if entry.action == ActionFlow && entry.flow.closed.Load() {
+			d.tombstoneEntry(entry, now)
 		}
 		visited++
 		if visited >= flowSweepLimit {
 			break
 		}
+	}
+	if d.tablePeak > mapShrinkThreshold && len(d.table) <= d.tablePeak/mapShrinkRatio {
+		table := make(map[flowKey]*flowEntry, len(d.table))
+		for key, entry := range d.table {
+			table[key] = entry
+		}
+		d.table = table
+		d.tablePeak = len(table)
 	}
 }
 

@@ -318,9 +318,12 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 
 				conn, err := tr.DialEarly(dialCtx, udpAddr, tlsCfg, cfg)
 				if err != nil {
+					// 先关底层 pktConn：dialerProxy 下 tr.Close 会阻塞等待无超时的 Read 返回。
+					pktConn.Close()
+					tr.Close()
 					return nil, err
 				}
-				context.AfterFunc(conn.Context(), func() { tr.Close(); pktConn.Close() })
+				context.AfterFunc(conn.Context(), func() { pktConn.Close(); tr.Close() })
 
 				switch quicParams.Congestion {
 				case "reno":

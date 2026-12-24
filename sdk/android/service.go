@@ -192,12 +192,13 @@ func (w *platformInterfaceWrapper) UsePlatformConnectionOwnerFinder() bool {
 
 func (w *platformInterfaceWrapper) FindConnectionOwner(request *adapter.FindConnectionOwnerRequest) (*adapter.ConnectionOwner, error) {
 	if w.useProcFS {
-		var source netip.AddrPort
-		var destination netip.AddrPort
-		sourceAddr, _ := netip.ParseAddr(request.SourceAddress)
-		source = netip.AddrPortFrom(sourceAddr, uint16(request.SourcePort))
+		sourceAddr, err := netip.ParseAddr(request.SourceAddress)
+		if err != nil {
+			return nil, E.Cause(err, "parse source")
+		}
+		source := netip.AddrPortFrom(sourceAddr.Unmap(), uint16(request.SourcePort))
 		destAddr, _ := netip.ParseAddr(request.DestinationAddress)
-		destination = netip.AddrPortFrom(destAddr, uint16(request.DestinationPort))
+		destination := netip.AddrPortFrom(destAddr.Unmap(), uint16(request.DestinationPort))
 
 		var network string
 		switch request.IpProtocol {

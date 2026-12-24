@@ -12,7 +12,7 @@
 ## Android
 
 - 标准与 legacy AAR 都含 `arm64-v8a/armeabi-v7a/x86/x86_64`；两个客户端最终 APK 仍可只交付 ARM32/64。
-- Go1.27.3、JDK17、gomobile0.1.13、NDK29.0.14206865；标准 API24、legacy API21，legacy 不启用 Naive。
+- Go1.27.5、JDK17、gomobile0.1.13、NDK29.0.14206865；标准 API24、legacy API21，legacy 不启用 Naive。
 - 实检 AAR ZIP 中 JNI，ELF机器号分别183/40/3/62；64位 LOAD 满足16KiB、32位4KiB对齐。
 - Java包 `io.raybox.raybox`，产物 `raybox.aar`/`raybox-legacy.aar`；校验公开方法签名 `CommandServer.pause/wake/resetNetwork:()V`、`PlatformInterface.useProcFS:()Z`、`Raybox.version:()Ljava/lang/String;`。不再提供 `xrayVersion`。
 - 每 ABI 保留 KunBox 拨号、WireGuard、目标改写和 sing-tun TCP 限额标记；禁止旧恢复、Tailscale、sing-box私有Encryption实现。Xray原生Encryption不在禁止范围。

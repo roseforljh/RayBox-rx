@@ -83,21 +83,11 @@ func NewCommandServer(handler CommandServerHandler, platformInterface PlatformIn
 		// GroupID:          sGroupID,
 		// SystemProxyEnabled: false,
 	})
-	oomRecorder := oomkiller.NewRecorder(OOMRecorderOptions(server.StartedService))
-	service.MustRegister[*oomkiller.Recorder](ctx, oomRecorder)
-	oomRecorder.Start()
-	server.oomRecorder = oomRecorder
+	// 默认禁止启动本地 oomRecorder 与 powerreport，避免把节点配置或连接域名写入磁盘。
 	server.managedService = daemon.NewManagedService(daemon.ManagedServiceOptions{
-		Handler:     (*platformHandler)(server),
-		Debug:       sDebug,
-		OOMRecorder: oomRecorder,
+		Handler: (*platformHandler)(server),
+		Debug:   sDebug,
 	})
-	if sPowerReportEnabled {
-		err := powerManager.Start(PowerReportOptions(server.StartedService))
-		if err != nil {
-			log.StdLogger().Error(E.Cause(err, "start power report recorder"))
-		}
-	}
 	return server, nil
 }
 
@@ -197,7 +187,9 @@ func (s *CommandServer) Close() {
 	}
 	common.Close(s.listener)
 	s.StartedService.Close()
-	s.oomRecorder.Close()
+	if s.oomRecorder != nil {
+		s.oomRecorder.Close()
+	}
 	s.powerManager.Close()
 }
 
@@ -208,10 +200,6 @@ type OverrideOptions struct {
 }
 
 func (s *CommandServer) StartOrReloadService(configContent string, options *OverrideOptions) error {
-	saveConfigSnapshot(configContent)
-	if s.powerManager.Recorder() != nil {
-		copyConfigSnapshot(filepath.Join(sWorkingPath, powerreport.DraftDirectoryName))
-	}
 	err := s.StartedService.StartOrReloadService(s.ctx, configContent, &daemon.OverrideOptions{
 		AutoRedirect:   options.AutoRedirect,
 		IncludePackage: iteratorToArray(options.IncludePackage),

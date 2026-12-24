@@ -61,10 +61,8 @@ func configSnapshotPath() string {
 	return filepath.Join(sBasePath, "configuration.json")
 }
 
-func saveConfigSnapshot(configContent string) {
-	snapshotPath := configSnapshotPath()
-	os.WriteFile(snapshotPath, []byte(configContent), 0o666)
-	chownReport(snapshotPath)
+func saveConfigSnapshot(_ string) {
+	// 禁止将含节点密钥的明文配置落盘到 configuration.json。
 }
 
 func redirectStderr(path string) error {

@@ -22,7 +22,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
           cache-dependency-path: go.sum
       - uses: actions/setup-java@v4
         with:
@@ -35,7 +35,7 @@ jobs:
       - name: Install Android SDK and NDK
         run: sdkmanager "platforms;android-37" "build-tools;36.0.0" "ndk;29.0.14206865"
       - name: Test protected dialer and RayBox protocol integration
-        run: go test ./common/dialer ./protocol/session ./protocol/streamconn -count=1 -timeout 120s
+        run: go test ./sdk/android ./sdk/android/internal/procfs ./common/dialer ./protocol/session ./protocol/streamconn -count=1 -timeout 120s
       - name: Test RX, OOB transport and certificate reload
         run: go test ./internal/protocol/transport/internet/splithttp ./internal/protocol/transport/internet/tls ./internal/protocol/infra/conf -run '^(TestRX|TestXrayRX|TestOOB|TestCertificateReload)' -count=1 -timeout 120s
       - name: Test Android artifact validation helpers

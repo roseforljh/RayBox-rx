@@ -10,6 +10,12 @@ RayBox-rx 是单一 Go 模块 `github.com/roseforljh/RayBox-rx`。现有代码�
 | metacubex uTLS | v1.8.7，本地移植 Chrome 155；保留 Meta 扩展接口 | `third_party/utls/` | BSD-3-Clause，见 [`SOURCE.md`](third_party/utls/SOURCE.md) |
 | XTLS uTLS | `v0.0.0-20261106062530-666e20f266ac`，协议层 TCP TLS/REALITY 使用 | 固定 Go 模块依赖 | BSD-3-Clause，保留模块许可证 |
 
+## Xray v26.12.22 / sing-box v1.14.11 选择性跟进
+
+- 保留上表导入基线、`vnext` 配置、RX/OOB、PacketDown、H2 和本地 uTLS。同步连接关闭、XHTTP、Vision 跨写记录、休眠后 0-RTT 票据过期等修复，未切换整套上游配置格式。
+- VLESS 入站按认证用户实例管理生命周期。`api rmu` 取消相应会话；XUDP 仅在同一代凭据下复用，关闭入站同时取消无邮箱基础用户。共享凭据的全部连接属于同一撤销范围。
+- 运行层同步 DNS/FakeIP、TLS、规则集、进程查询和资源回收修复。构建工具链为 Go 1.27.5；`sing` 锁定 `7151e5119da6`、`sing-quic` 锁定 `4e091c605615`、`sagernet/quic-go` 锁定 `v0.61.0-sing-box-mod.16`。下方历史记录不是当前依赖清单，以 `go.mod` 和 `go.sum` 为准。
+
 ## Xray v26.11.9 选择性跟进（2026-11-10）
 
 基线仍为 v26.10.31，未整体替换内置协议源码。本次移植：读超时返回 `ErrReadTimeout`（#7327）、MUX 公共写入串行化（`5745dea2b44f`）、动态入站启动失败清理（#7223）、MASQUE 默认私网保护（#7329 的安全修复部分）、WireGuard 端点 DNS 等待遵守连接截止时间（#7323）。MUX 包装保留底层 `Close` / `Interrupt`，避免取消被包装层吞掉。

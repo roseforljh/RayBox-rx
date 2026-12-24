@@ -70,6 +70,9 @@ func appendDomainResolver(transports []string, rawOptions any) []string {
 	if dialerOptions.DomainResolver == nil || dialerOptions.DomainResolver.Server == "" {
 		return transports
 	}
+	if backup := dialerOptions.DomainResolver.FallbackServer; backup != "" {
+		transports = append(transports, backup)
+	}
 	return append(transports, dialerOptions.DomainResolver.Server)
 }
 

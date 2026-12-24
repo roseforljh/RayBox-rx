@@ -115,6 +115,9 @@ func handle(ctx context.Context, s *Session, output buf.Writer) {
 		writer.hasError = true
 	}
 
+	if s.readerDone != nil {
+		close(s.readerDone)
+	}
 	writer.Close()
 	s.Close(false)
 }
@@ -197,15 +200,27 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 		if err != nil {
 			return err
 		}
+		key := xudpKey{GlobalID: meta.GlobalID}
+		var owner context.Context
+		if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.UserContext != nil {
+			owner = inbound.UserContext
+			key.owner = owner.Done()
+			if err := owner.Err(); err != nil {
+				buf.ReleaseMulti(mb)
+				return err
+			}
+		}
+		s := &Session{parent: w.sessionManager, ID: meta.SessionID, transferType: protocol.TransferTypePacket}
 		XUDPManager.Lock()
-		x := XUDPManager.Map[meta.GlobalID]
+		x := XUDPManager.Map[key]
 		if x == nil {
-			x = &XUDP{GlobalID: meta.GlobalID}
-			XUDPManager.Map[meta.GlobalID] = x
+			x = &XUDP{xudpKey: key}
+			XUDPManager.Map[key] = x
 			XUDPManager.Unlock()
 		} else {
 			if x.Status == Initializing { // nearly impossible
 				XUDPManager.Unlock()
+				buf.ReleaseMulti(mb)
 				errors.LogWarningInner(ctx, errors.New("conflict"), "XUDP hit ", meta.GlobalID)
 				// It's not a good idea to return an err here, so just let client wait.
 				// Client will receive an End frame after sending a Keep frame.
@@ -213,7 +228,14 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			}
 			x.Status = Initializing
 			XUDPManager.Unlock()
-			x.Mux.Close(false) // detach from previous Mux
+			x.Mux.Close(false)
+			select {
+			case <-x.Mux.readerDone:
+				x.Mux.input.(*pipe.Reader).Recover()
+			case <-time.After(100 * time.Millisecond):
+				// A blocked old transport must not hold up the new mux or share its reader.
+				x.Interrupt()
+			}
 			b := buf.New()
 			b.Write(mb[0].Bytes())
 			b.UDP = mb[0].UDP
@@ -223,6 +245,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			} else {
 				b.Release()
 				mb = nil
+				s.input, s.output = x.Mux.input, x.Mux.output
 			}
 			errors.LogInfoInner(ctx, err, "XUDP hit ", meta.GlobalID)
 		}
@@ -232,32 +255,38 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			link, err := w.dispatcher.Dispatch(ctx, meta.Target)
 			if err != nil {
 				XUDPManager.Lock()
-				delete(XUDPManager.Map, x.GlobalID)
+				delete(XUDPManager.Map, key)
+				if x.stopRevoke != nil {
+					x.stopRevoke()
+				}
 				XUDPManager.Unlock()
+				buf.ReleaseMulti(mb)
 				err = errors.New("XUDP new ", meta.GlobalID).Base(errors.New("failed to dispatch request to ", meta.Target).Base(err))
 				return err // it will break the whole Mux connection
 			}
 			link.Writer.WriteMultiBuffer(mb) // it's meaningless to test a new pipe
-			x.Mux = &Session{
-				input:  link.Reader,
-				output: link.Writer,
-			}
+			s.input, s.output = link.Reader, link.Writer
 			errors.LogInfoInner(ctx, err, "XUDP new ", meta.GlobalID)
 		}
-		x.Mux = &Session{
-			input:        x.Mux.input,
-			output:       x.Mux.output,
-			parent:       w.sessionManager,
-			ID:           meta.SessionID,
-			transferType: protocol.TransferTypePacket,
-			XUDP:         x,
+		// Register before publishing the session to reconnects. Same lock order as Close.
+		s.XUDP, s.readerDone = x, make(chan struct{})
+		s.parent.Lock()
+		XUDPManager.Lock()
+		if (owner != nil && owner.Err() != nil) || !s.parent.addLocked(s) {
+			delete(XUDPManager.Map, key)
+			if x.stopRevoke != nil {
+				x.stopRevoke()
+			}
+			XUDPManager.Unlock()
+			s.parent.Unlock()
+			common.Interrupt(s.input)
+			common.Close(s.output)
+			return errors.New("XUDP owner or session manager closed")
 		}
-		x.Status = Active
-		if !w.sessionManager.Add(x.Mux) {
-			x.Mux.Close(false)
-			return errors.New("failed to add new session")
-		}
-		go handle(ctx, x.Mux, w.link.Writer)
+		x.activate(owner, s)
+		go handle(ctx, s, w.link.Writer)
+		XUDPManager.Unlock()
+		s.parent.Unlock()
 		return nil
 	}
 

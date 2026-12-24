@@ -1,5 +1,13 @@
 # 发布快照验证
 
+## v0.0.6 之后的候选工作树（Go 1.27.5）
+
+- 本机回环：调用 `api rmu` 后，同一 VLESS 用户的两条既有 TCP 流均在 16 ms 收到 EOF；该用户新连接被拒绝，其他用户既有和新连接正常。`api adu` 重加相同 UUID 后仅新连接恢复。该时间为本机观察值，不是远端延迟承诺。
+- `go test -race -count=10 -run 'Test(XUDPCredentialLifetime|RemoveUserCancelsOnlyMatchingSessions|TicketExpiryIsWallClock)' ./internal/protocol/common/mux ./internal/protocol/proxy/vless/inbound ./internal/protocol/proxy/vless/encryption` 通过。覆盖同凭据 XUDP 重连、跨凭据隔离、入站关闭和票据过期。
+- Linux amd64、Windows amd64 服务端构建通过。升级期间完成 Windows 客户端启动、切换和退出，以及临时快照 Android 标准、兼容 ARM64 AAR 验证；不等于最终全 ABI 发布构建或真实运营商线路验证。
+
+## 历史记录
+
 日期：2026-10-30。项目名：RayBox-rx。
 
 ## HTTP/80 RX 控制安全加固

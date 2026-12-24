@@ -6,8 +6,10 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -67,12 +69,14 @@ type System struct {
 	closed               bool
 	udpNat               *UDPNat
 	udpNATOptions        UDPNatOptions
+	udpDelivered         bool
 	dispatcher           *ForwardDispatcher
 	bindInterface        bool
 	interfaceFinder      control.InterfaceFinder
 	frontHeadroom        int
 	txChecksumOffload    bool
 	multiPendingPackets  bool
+	identification       atomic.Uint32
 }
 
 type Session struct {
@@ -148,6 +152,8 @@ func NewSystem(options StackOptions) (Stack, error) {
 			MaxSize:          options.UDPNATMax,
 			InterfaceFinder:  options.InterfaceFinder,
 			ExcludeInterface: []string{options.TunOptions.Name},
+			Logger:           options.Logger,
+			MemoryPressure:   options.MemoryPressure,
 		},
 		bindInterface:       options.ForwarderBindInterface,
 		interfaceFinder:     options.InterfaceFinder,
@@ -231,7 +237,9 @@ func (s *System) Start() error {
 
 func (s *System) start() error {
 	_ = fixWindowsFirewall()
-	var listener net.ListenConfig
+	listener := net.ListenConfig{
+		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 2 * time.Hour, Interval: 75 * time.Second, Count: 9},
+	}
 	if s.bindInterface {
 		listener.Control = control.Append(listener.Control, func(network, address string, conn syscall.RawConn) error {
 			bindErr := control.BindToInterface0(s.interfaceFinder, conn, network, address, s.tunName, -1, true)
@@ -398,6 +406,7 @@ func (s *System) tunLoop() {
 			}
 		}
 		s.dispatcher.Flush()
+		s.yieldUDPDelivery()
 	}
 }
 
@@ -418,6 +427,7 @@ func (s *System) wintunLoop(winTun WinTun) {
 			}
 		}
 		s.dispatcher.Flush()
+		s.yieldUDPDelivery()
 		release()
 	}
 }
@@ -466,6 +476,7 @@ func (s *System) batchLoopLinux(linuxTUN LinuxTUN, batchSize int) {
 			writeBuffers = writeBuffers[:0]
 		}
 		s.dispatcher.Flush()
+		s.yieldUDPDelivery()
 	}
 }
 
@@ -512,8 +523,17 @@ func (s *System) batchLoopDarwin(darwinTUN DarwinTUN) {
 			buf.ReleaseMulti(writeBuffers)
 		}
 		s.dispatcher.Flush()
+		s.yieldUDPDelivery()
 		buf.ReleaseMulti(releaseBuffers)
 	}
+}
+
+func (s *System) yieldUDPDelivery() {
+	if !s.udpDelivered {
+		return
+	}
+	s.udpDelivered = false
+	runtime.Gosched()
 }
 
 func (s *System) processPacket(packet []byte) bool {
@@ -578,6 +598,10 @@ func (s *System) acceptLoop(listener net.Listener, tcpNat *TCPNat) {
 			_ = conn.Close()
 			continue
 		}
+		// 仅在通过 4096 上限准入后标记已建立，避免被拒会话长时间驻留 NAT。
+		session.Lock()
+		session.established = true
+		session.Unlock()
 		s.tcpHandlerWait.Add(1)
 		go func(connection *systemTCPConnection, connectionSession *TCPSession) {
 			defer s.tcpHandlerWait.Done()
@@ -707,6 +731,8 @@ func (s *System) processIPv4(ipHdr header.IPv4) (writeBack bool, err error) {
 		err = s.processIPv4UDP(ipHdr, ipHdr.Payload())
 	case header.ICMPv4ProtocolNumber:
 		writeBack, err = s.processIPv4ICMP(ipHdr, ipHdr.Payload())
+	default:
+		writeBack = false
 	}
 	if err != nil {
 		writeBack = false
@@ -735,6 +761,8 @@ func (s *System) processIPv6(ipHdr header.IPv6) (writeBack bool, err error) {
 		err = s.processIPv6UDP(ipHdr, ipHdr.Payload())
 	case header.ICMPv6ProtocolNumber:
 		writeBack, err = s.processIPv6ICMP(ipHdr, ipHdr.Payload())
+	default:
+		writeBack = false
 	}
 	if err != nil {
 		writeBack = false
@@ -757,7 +785,7 @@ func (s *System) processIPv4TCP(ipHdr header.IPv4, tcpHdr header.TCP) (bool, err
 	if !destination.Addr().IsGlobalUnicast() {
 		return false, nil
 	} else if source.Addr() == s.inet4Address && source.Port() == s.tcpPort {
-		session := s.tcpNat4.LookupBack(destination.Port())
+		session := s.tcpNat4.lookupBack(destination.Port(), tcpHdr.Flags())
 		if session == nil {
 			return false, E.New("ipv4: tcp: session not found: ", destination.Port())
 		}
@@ -776,7 +804,7 @@ func (s *System) processIPv4TCP(ipHdr header.IPv4, tcpHdr header.TCP) (bool, err
 			}
 		}
 		if !loopback {
-			natPort := s.tcpNat4.Lookup(source, destination)
+			natPort := s.tcpNat4.lookup(source, destination, tcpHdr.Flags())
 			if natPort == 0 {
 				return false, E.New("ipv4: tcp: NAT port space exhausted")
 			}
@@ -800,7 +828,7 @@ func (s *System) processIPv6TCP(ipHdr header.IPv6, tcpHdr header.TCP) (bool, err
 	if !destination.Addr().IsGlobalUnicast() {
 		return false, nil
 	} else if source.Addr() == s.inet6Address && source.Port() == s.tcpPort6 {
-		session := s.tcpNat6.LookupBack(destination.Port())
+		session := s.tcpNat6.lookupBack(destination.Port(), tcpHdr.Flags())
 		if session == nil {
 			return false, E.New("ipv6: tcp: session not found: ", destination.Port())
 		}
@@ -819,7 +847,7 @@ func (s *System) processIPv6TCP(ipHdr header.IPv6, tcpHdr header.TCP) (bool, err
 			}
 		}
 		if !loopback {
-			natPort := s.tcpNat6.Lookup(source, destination)
+			natPort := s.tcpNat6.lookup(source, destination, tcpHdr.Flags())
 			if natPort == 0 {
 				return false, E.New("ipv6: tcp: NAT port space exhausted")
 			}
@@ -919,7 +947,8 @@ func (s *System) processIPv4UDP(ipHdr header.IPv4, udpHdr header.UDP) error {
 	if !destination.Addr.IsGlobalUnicast() {
 		return nil
 	}
-	s.udpNat.NewPacket([][]byte{udpHdr.Payload()}, source, destination, ipHdr)
+	s.udpNat.NewPacket([][]byte{udpHdr.Payload()}, source, destination, nil)
+	s.udpDelivered = true
 	return nil
 }
 
@@ -932,34 +961,40 @@ func (s *System) processIPv6UDP(ipHdr header.IPv6, udpHdr header.UDP) error {
 	if !destination.Addr.IsGlobalUnicast() {
 		return nil
 	}
-	s.udpNat.NewPacket([][]byte{udpHdr.Payload()}, source, destination, ipHdr)
+	s.udpNat.NewPacket([][]byte{udpHdr.Payload()}, source, destination, nil)
+	s.udpDelivered = true
 	return nil
 }
 
 func (s *System) preparePacketConnection(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
 	var writer N.PacketWriter
 	if source.IsIPv4() {
-		packet := userData.(header.IPv4)
-		headerLen := packet.HeaderLength() + header.UDPMinimumSize
-		headerCopy := make([]byte, headerLen)
-		copy(headerCopy, packet[:headerLen])
+		replyHeader := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize)
+		header.IPv4(replyHeader).Encode(&header.IPv4Fields{
+			TTL:      synthesizedTTL,
+			Protocol: uint8(header.UDPProtocolNumber),
+			DstAddr:  source.Addr,
+		})
+		header.UDP(replyHeader[header.IPv4MinimumSize:]).SetDestinationPort(source.Port)
 		writer = &systemUDPPacketWriter4{
 			s.tun,
 			s.frontHeadroom + PacketOffset,
-			headerCopy,
-			source.AddrPort(),
+			replyHeader,
+			&s.identification,
 			s.txChecksumOffload,
 		}
 	} else {
-		packet := userData.(header.IPv6)
-		headerLen := len(packet) - int(packet.PayloadLength()) + header.UDPMinimumSize
-		headerCopy := make([]byte, headerLen)
-		copy(headerCopy, packet[:headerLen])
+		replyHeader := make([]byte, header.IPv6MinimumSize+header.UDPMinimumSize)
+		header.IPv6(replyHeader).Encode(&header.IPv6Fields{
+			TransportProtocol: header.UDPProtocolNumber,
+			HopLimit:          synthesizedTTL,
+			DstAddr:           source.Addr,
+		})
+		header.UDP(replyHeader[header.IPv6MinimumSize:]).SetDestinationPort(source.Port)
 		writer = &systemUDPPacketWriter6{
 			s.tun,
 			s.frontHeadroom + PacketOffset,
-			headerCopy,
-			source.AddrPort(),
+			replyHeader,
 			s.txChecksumOffload,
 		}
 	}
@@ -1008,7 +1043,7 @@ type systemUDPPacketWriter4 struct {
 	tun               Tun
 	frontHeadroom     int
 	header            []byte
-	source            netip.AddrPort
+	identification    *atomic.Uint32
 	txChecksumOffload bool
 }
 
@@ -1022,10 +1057,9 @@ func (w *systemUDPPacketWriter4) preparePacket(buffer *buf.Buffer, destination M
 	copy(buffer.ExtendHeader(len(w.header)), w.header)
 	ipHdr := header.IPv4(buffer.Bytes())
 	ipHdr.SetTotalLength(uint16(buffer.Len()))
-	ipHdr.SetDestinationAddress(ipHdr.SourceAddress())
+	ipHdr.SetID(uint16(w.identification.Add(1)))
 	ipHdr.SetSourceAddr(destination.Addr)
 	udpHdr := header.UDP(ipHdr.Payload())
-	udpHdr.SetDestinationPort(udpHdr.SourcePort())
 	udpHdr.SetSourcePort(destination.Port)
 	udpHdr.SetLength(uint16(payloadLen + header.UDPMinimumSize))
 	if !w.txChecksumOffload {
@@ -1101,7 +1135,6 @@ type systemUDPPacketWriter6 struct {
 	tun               Tun
 	frontHeadroom     int
 	header            []byte
-	source            netip.AddrPort
 	txChecksumOffload bool
 }
 
@@ -1116,10 +1149,8 @@ func (w *systemUDPPacketWriter6) preparePacket(buffer *buf.Buffer, destination M
 	ipHdr := header.IPv6(buffer.Bytes())
 	udpLen := uint16(header.UDPMinimumSize + payloadLen)
 	ipHdr.SetPayloadLength(udpLen)
-	ipHdr.SetDestinationAddress(ipHdr.SourceAddress())
 	ipHdr.SetSourceAddr(destination.Addr)
 	udpHdr := header.UDP(ipHdr.Payload())
-	udpHdr.SetDestinationPort(udpHdr.SourcePort())
 	udpHdr.SetSourcePort(destination.Port)
 	udpHdr.SetLength(udpLen)
 	if !w.txChecksumOffload {

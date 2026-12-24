@@ -13,11 +13,10 @@ const (
 	ICMPTimeout                = 10 * time.Second
 	DefaultURLTestInterval     = 3 * time.Minute
 	DefaultURLTestIdleTimeout  = 30 * time.Minute
-	StartTimeout               = 10 * time.Second
-	StopTimeout                = 5 * time.Second
-	FatalStopTimeout           = 10 * time.Second
-	FakeIPMetadataSaveInterval = 10 * time.Second
-	TLSFragmentFallbackDelay   = 500 * time.Millisecond
+	StartTimeout              = 10 * time.Second
+	StopTimeout               = 5 * time.Second
+	FatalStopTimeout          = 10 * time.Second
+	TLSFragmentFallbackDelay  = 500 * time.Millisecond
 )
 
 var PortProtocols = map[uint16]string{

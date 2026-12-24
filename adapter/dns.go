@@ -32,6 +32,7 @@ type DNSClient interface {
 }
 
 type DNSQueryOptions struct {
+	FallbackServer         string
 	Transport              DNSTransport
 	Strategy               C.DomainStrategy
 	LookupStrategy         C.DomainStrategy

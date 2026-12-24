@@ -86,10 +86,10 @@ def manifest(kind, files):
               "protocolLicense": "docs/reference/protocol/LICENSE"}
     if kind == "windows":
         return {**common, "fullHead": SHA, "tag": "v" + VERSION, "source": source, "assets": assets,
-                "goos": "windows", "goarch": "amd64", "pe": {"machine": "amd64"}, "goVersion": "go version go1.27.3 windows/amd64"}
+                "goos": "windows", "goarch": "amd64", "pe": {"machine": "amd64"}, "goVersion": "go version go1.27.5 windows/amd64"}
     return {**common, "schemaVersion": 1, "tag": "v" + VERSION, "rxDefault": False, "oobDefault": False,
             "source": {**source, "entry": "cmd/raybox-server"},
-            "architectures": ["amd64", "arm64", "armv7"], "goVersion": "go version go1.27.3 linux/amd64",
+            "architectures": ["amd64", "arm64", "armv7"], "goVersion": "go version go1.27.5 linux/amd64",
             "assets": {k: v for k, v in assets.items() if k.startswith("raybox-linux")}}
 
 

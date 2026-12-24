@@ -321,7 +321,7 @@ func (c *Config) FillStreamRequest(request *http.Request, sessionId string, seqS
 	}
 
 	c.ApplyXPaddingToRequest(request, config)
-	c.ApplyMetaToRequest(request, sessionId, "")
+	c.ApplyMetaToRequest(request, sessionId, seqStr)
 
 	if request.Body != nil && !c.NoGRPCHeader { // stream-up/one
 		request.Header.Set("Content-Type", "application/grpc")

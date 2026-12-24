@@ -137,6 +137,8 @@ func buildAndroidVariant(config AndroidBuildConfig, bindTarget string) {
 	args = append(args, "./sdk/android")
 
 	command := exec.Command(build_shared.GoBinPath+"/gomobile", args...)
+	// Go 1.27.5 rejects Cronet's exact static archive flag by default.
+	command.Env = append(os.Environ(), `CGO_LDFLAGS_ALLOW=^-l:libcronet\.a$`)
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
 	err := command.Run()

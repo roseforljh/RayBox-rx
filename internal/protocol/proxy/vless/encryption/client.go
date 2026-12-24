@@ -112,7 +112,7 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 
 	if i.Seconds > 0 {
 		i.RWLock.RLock()
-		if time.Now().Before(i.Expire) {
+		if time.Now().Round(0).Before(i.Expire) {
 			c.Client = i
 			c.UnitedKey = append(i.PfsKey, nfsKey...) // different unitedKey for each connection
 			nfsAEAD.Seal(clientHello[:ivAndRealysLength], nil, EncodeLength(32), nil)
@@ -187,7 +187,9 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 
 	if i.Seconds > 0 && seconds > 0 {
 		i.RWLock.Lock()
-		i.Expire = time.Now().Add(time.Duration(seconds) * time.Second)
+		// 使用墙钟而非单调时钟：服务端按墙钟清理票据，而设备休眠（如 Android）时单调时钟会暂停，
+		// 可能导致客户端在唤醒后仍复用服务端已淘汰的 0-RTT 票据。
+		i.Expire = time.Now().Round(0).Add(time.Duration(seconds) * time.Second)
 		i.PfsKey = pfsKey
 		i.Ticket = encryptedTicket[:16]
 		i.RWLock.Unlock()

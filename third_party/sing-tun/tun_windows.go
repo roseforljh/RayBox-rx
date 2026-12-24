@@ -22,7 +22,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var TunnelType = "sing-tun"
+var (
+	TunnelType              = "sing-tun"
+	ipv6AllRoutersMulticast = winsys.FWP_BYTE_ARRAY16{ByteArray16: [16]uint8{0xff, 0x02, 15: 0x02}}
+)
 
 type NativeTun struct {
 	adapter     *wintun.Adapter
@@ -34,6 +37,8 @@ type NativeTun struct {
 	closeOnce   sync.Once
 	close       atomic.Int32
 	fwpmSession uintptr
+
+	interfaceChangeListener *winipcfg.InterfaceChangeCallback
 }
 
 func New(options Options) (WinTun, error) {
@@ -132,6 +137,7 @@ func (t *NativeTun) configure() error {
 		inetIf.OtherStatefulConfigurationSupported = false
 		inetIf.NLMTU = t.options.MTU
 		if t.options.AutoRoute {
+			inetIf.DisableDefaultRoutes = false
 			inetIf.UseAutomaticMetric = false
 			inetIf.Metric = 0
 		}
@@ -151,6 +157,7 @@ func (t *NativeTun) configure() error {
 		inet6If.OtherStatefulConfigurationSupported = false
 		inet6If.NLMTU = t.options.MTU
 		if t.options.AutoRoute {
+			inet6If.DisableDefaultRoutes = false
 			inet6If.UseAutomaticMetric = false
 			inet6If.Metric = 0
 		}
@@ -273,6 +280,48 @@ func (t *NativeTun) Start() error {
 		}*/
 
 		if len(t.options.Inet6Address) == 0 {
+			// 在严格路由阻断 IPv6 前放行 NDP（RS/NS/NA），避免链路邻居发现中断。
+			ndpCondition := make([]winsys.FWPM_FILTER_CONDITION0, 4)
+			ndpCondition[0].FieldKey = winsys.FWPM_CONDITION_IP_PROTOCOL
+			ndpCondition[0].MatchType = winsys.FWP_MATCH_EQUAL
+			ndpCondition[0].ConditionValue.Type = winsys.FWP_UINT8
+			ndpCondition[0].ConditionValue.Value = uintptr(winsys.IPPROTO_ICMPV6)
+			ndpCondition[1].FieldKey = winsys.FWPM_CONDITION_ICMP_TYPE
+			ndpCondition[1].MatchType = winsys.FWP_MATCH_EQUAL
+			ndpCondition[1].ConditionValue.Type = winsys.FWP_UINT16
+			ndpCondition[2].FieldKey = winsys.FWPM_CONDITION_ICMP_CODE
+			ndpCondition[2].MatchType = winsys.FWP_MATCH_EQUAL
+			ndpCondition[2].ConditionValue.Type = winsys.FWP_UINT16
+			ndpCondition[2].ConditionValue.Value = 0
+			ndpCondition[3].FieldKey = winsys.FWPM_CONDITION_IP_REMOTE_ADDRESS
+			ndpCondition[3].MatchType = winsys.FWP_MATCH_EQUAL
+			ndpCondition[3].ConditionValue.Type = winsys.FWP_BYTE_ARRAY16_TYPE
+			ndpCondition[3].ConditionValue.Value = uintptr(unsafe.Pointer(&ipv6AllRoutersMulticast))
+			for _, ndpMessage := range []struct {
+				name          string
+				icmpType      uint16
+				numConditions uint32
+			}{
+				{"router solicitation", 133, 4},
+				{"neighbor solicitation", 135, 3},
+				{"neighbor advertisement", 136, 3},
+			} {
+				ndpCondition[1].ConditionValue.Value = uintptr(ndpMessage.icmpType)
+				ndpFilter := winsys.FWPM_FILTER0{}
+				ndpFilter.FilterCondition = &ndpCondition[0]
+				ndpFilter.NumFilterConditions = ndpMessage.numConditions
+				ndpFilter.DisplayData = winsys.CreateDisplayData(TunnelType, "allow ipv6 "+ndpMessage.name)
+				ndpFilter.SubLayerKey = subLayerKey
+				ndpFilter.LayerKey = winsys.FWPM_LAYER_ALE_AUTH_CONNECT_V6
+				ndpFilter.Action.Type = winsys.FWP_ACTION_PERMIT
+				ndpFilter.Weight.Type = winsys.FWP_UINT8
+				ndpFilter.Weight.Value = uintptr(13)
+				err = winsys.FwpmFilterAdd0(engine, &ndpFilter, 0, &filterId)
+				if err != nil {
+					return os.NewSyscallError("FwpmFilterAdd0", err)
+				}
+			}
+
 			blockFilter := winsys.FWPM_FILTER0{}
 			blockFilter.DisplayData = winsys.CreateDisplayData(TunnelType, "block ipv6")
 			blockFilter.SubLayerKey = subLayerKey
@@ -364,6 +413,30 @@ func (t *NativeTun) Start() error {
 				return os.NewSyscallError("FwpmFilterAdd0", err)
 			}
 		}
+	}
+	// RAS may reset the TUN route metric. Never modify another adapter's settings.
+	logger := t.options.Logger
+	ipv4, ipv6 := len(t.options.Inet4Address) > 0, len(t.options.Inet6Address) > 0
+	t.interfaceChangeListener, err = winipcfg.RegisterInterfaceChangeCallback(func(kind winipcfg.MibNotificationType, changed *winipcfg.MibIPInterfaceRow) {
+		if kind != winipcfg.MibParameterNotification || changed.InterfaceLUID != luid || t.close.Load() != 0 {
+			return
+		}
+		if !(ipv4 && changed.Family == windows.AF_INET || ipv6 && changed.Family == windows.AF_INET6) {
+			return
+		}
+		row, err := luid.IPInterface(changed.Family)
+		if err == nil && (row.DisableDefaultRoutes || row.UseAutomaticMetric || row.Metric != 0) {
+			row.DisableDefaultRoutes = false
+			row.UseAutomaticMetric = false
+			row.Metric = 0
+			err = row.Set()
+		}
+		if err != nil && logger != nil {
+			logger.Warn(E.Cause(err, "restore TUN route metric"))
+		}
+	})
+	if err != nil && logger != nil {
+		logger.Warn(E.Cause(err, "monitor TUN route metric"))
 	}
 	return nil
 }
@@ -556,6 +629,9 @@ func (t *NativeTun) Close() error {
 		t.close.Store(1)
 		windows.SetEvent(t.readWait)
 		t.running.Wait()
+		if t.interfaceChangeListener != nil {
+			t.interfaceChangeListener.Unregister()
+		}
 		t.session.End()
 		t.adapter.Close()
 		if t.fwpmSession != 0 {

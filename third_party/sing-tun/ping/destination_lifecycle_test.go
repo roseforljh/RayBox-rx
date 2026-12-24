@@ -11,7 +11,7 @@ func TestDestinationCloseCallbacksRunExactlyOnce(t *testing.T) {
 	accepted, peer := net.Pipe()
 	defer peer.Close()
 	destination := &Destination{
-		conn:      &Conn{conn: accepted},
+		conn:      &Conn{closer: accepted},
 		closeDone: make(chan struct{}),
 	}
 	var beforeClose atomic.Int32

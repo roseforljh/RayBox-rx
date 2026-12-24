@@ -8,6 +8,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/roseforljh/RayBox-rx/internal/protocol/app/dispatcher"
@@ -70,12 +71,20 @@ func init() {
 	}))
 }
 
+type userLifetime struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
 // Handler is an inbound connection handler that handles messages in VLess protocol.
 type Handler struct {
 	inboundHandlerManager  feature_inbound.Manager
 	policyManager          policy.Manager
 	stats                  stats.Manager
 	validator              vless.Validator
+	userMu                 sync.Mutex
+	closed                 bool
+	lifetimes              map[*protocol.MemoryUser]userLifetime
 	decryption             *encryption.ServerInstance
 	outboundHandlerManager outbound.Manager
 	observer               features.Feature
@@ -228,6 +237,12 @@ func (h *Handler) Close() error {
 	if h.decryption != nil {
 		h.decryption.Close()
 	}
+	h.userMu.Lock()
+	defer h.userMu.Unlock()
+	h.closed = true
+	for _, lifetime := range h.lifetimes {
+		lifetime.cancel()
+	}
 	for _, u := range h.validator.GetAll() {
 		h.RemoveReverse(u)
 	}
@@ -236,13 +251,46 @@ func (h *Handler) Close() error {
 
 // AddUser implements proxy.UserManager.AddUser().
 func (h *Handler) AddUser(ctx context.Context, u *protocol.MemoryUser) error {
+	h.userMu.Lock()
+	defer h.userMu.Unlock()
+	if h.closed {
+		return errors.New("VLESS inbound closed")
+	}
 	return h.validator.Add(u)
+}
+
+// Attach only to the credential generation that authenticated this request.
+func (h *Handler) userContext(u *protocol.MemoryUser) context.Context {
+	h.userMu.Lock()
+	defer h.userMu.Unlock()
+	if h.closed || h.validator.Get(u.Account.(*vless.MemoryAccount).ID.UUID()) != u {
+		return nil
+	}
+	if lifetime, ok := h.lifetimes[u]; ok {
+		return lifetime.ctx
+	}
+	if h.lifetimes == nil {
+		h.lifetimes = make(map[*protocol.MemoryUser]userLifetime)
+	}
+	ctx, cancel := context.WithCancel(h.ctx)
+	h.lifetimes[u] = userLifetime{ctx, cancel}
+	return ctx
 }
 
 // RemoveUser implements proxy.UserManager.RemoveUser().
 func (h *Handler) RemoveUser(ctx context.Context, e string) error {
-	h.RemoveReverse(h.validator.GetByEmail(e))
-	return h.validator.Del(e)
+	h.userMu.Lock()
+	defer h.userMu.Unlock()
+	u := h.validator.GetByEmail(e)
+	if err := h.validator.Del(e); err != nil {
+		return err
+	}
+	if lifetime, ok := h.lifetimes[u]; ok {
+		delete(h.lifetimes, u)
+		lifetime.cancel()
+	}
+	h.RemoveReverse(u)
+	return nil
 }
 
 // GetUser implements proxy.UserManager.GetUser().
@@ -588,6 +636,14 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		return errors.New("unknown request flow " + requestAddons.Flow)
 	}
 
+	lifetime := h.userContext(request.User)
+	if lifetime == nil {
+		return errors.New("VLESS user removed during handshake")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	inbound.UserContext = lifetime
+	defer context.AfterFunc(lifetime, cancel)()
 	if request.Command != protocol.RequestCommandMux {
 		ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
 			From:   connection.RemoteAddr(),

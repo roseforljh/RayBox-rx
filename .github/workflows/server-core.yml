@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  GO_VERSION: '1.27.3'
+  GO_VERSION: '1.27.5'
   GOTOOLCHAIN: local
   GOWORK: 'off'
 
@@ -31,6 +31,8 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: go.sum
+      - name: Test VLESS credential removal and ticket lifetime
+        run: go test ./internal/protocol/common/mux ./internal/protocol/proxy/vless/inbound ./internal/protocol/proxy/vless/encryption -count=1 -timeout 60s
       - name: Test server transport changes
         run: go test ./internal/protocol/transport/internet/splithttp ./internal/protocol/transport/internet/tls ./internal/protocol/infra/conf -run '^(TestRX|TestXrayRX|TestOOB|TestCertificateReload)' -count=1 -timeout 120s
 

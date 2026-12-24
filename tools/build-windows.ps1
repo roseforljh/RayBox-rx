@@ -72,7 +72,7 @@ if (Test-Path -LiteralPath $wintun) {
 }
 
 $go = (& go version).Trim()
-if ($LASTEXITCODE -ne 0 -or $go -notmatch '^go version go1\.27\.3 ') { throw "Go 1.27.3 required, found: $go" }
+if ($LASTEXITCODE -ne 0 -or $go -notmatch '^go version go1\.27\.5 ') { throw "Go 1.27.5 required, found: $go" }
 $head = Git-Value @('rev-parse', 'HEAD')
 $repository = 'roseforljh/RayBox-rx'
 $sourceCheck = Join-Path $root 'tools/check_android_artifacts.py'

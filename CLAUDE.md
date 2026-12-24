@@ -14,7 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 构建与检查
 
-要求Go1.27.3，`GOTOOLCHAIN=local`；Go缓存放D盘（`GOCACHE=D:/RayBox-rx/artifacts/build-cache/go`）。命令与Android环境见根README，构建脚本在 `tools/`，输出 `artifacts/`。
+要求Go1.27.5，`GOTOOLCHAIN=local`；Go缓存放D盘（`GOCACHE=D:/RayBox-rx/artifacts/build-cache/go`）。命令与Android环境见根README，构建脚本在 `tools/`，输出 `artifacts/`。
 
 只运行与改动有关的检查，纯文档不构建：
 

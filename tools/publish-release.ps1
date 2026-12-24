@@ -59,9 +59,9 @@ function Assert-Platform($kind, $manifest, $root) {
         }
         if ($kind -eq 'windows' -and ($manifest.fullHead -ne $sha -or $manifest.goos -ne 'windows' -or
             $manifest.goarch -ne 'amd64' -or $manifest.pe.machine -ne 'amd64' -or
-            $manifest.goVersion -notmatch '^go version go1\.27\.3 windows/amd64$')) { throw 'Invalid Windows architecture/toolchain' }
+            $manifest.goVersion -notmatch '^go version go1\.27\.5 windows/amd64$')) { throw 'Invalid Windows architecture/toolchain' }
         if ($kind -eq 'server' -and ($manifest.source.entry -ne 'cmd/raybox-server' -or
-            $manifest.goVersion -ne 'go version go1.27.3 linux/amd64' -or
+            $manifest.goVersion -ne 'go version go1.27.5 linux/amd64' -or
             (@($manifest.architectures | Sort-Object) -join ',') -ne 'amd64,arm64,armv7')) { throw 'Invalid server architecture/toolchain' }
     }
 }

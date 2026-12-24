@@ -134,6 +134,7 @@ func NewDNSQueryOptions(ctx context.Context, domainResolver *option.DomainResolv
 
 func domainResolveQueryOptions(domainResolver *option.DomainResolveOptions) adapter.DNSQueryOptions {
 	return adapter.DNSQueryOptions{
+		FallbackServer:         domainResolver.FallbackServer,
 		Strategy:               C.DomainStrategy(domainResolver.Strategy),
 		Timeout:                time.Duration(domainResolver.Timeout),
 		DisableCache:           domainResolver.DisableCache,

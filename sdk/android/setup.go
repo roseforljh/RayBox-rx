@@ -112,13 +112,48 @@ func ReloadSetupOptions(options *SetupOptions) {
 	}
 }
 
+func cleanupLegacyReports() error {
+	if sBasePath != "" {
+		if err := os.Remove(configSnapshotPath()); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if sWorkingPath == "" {
+		return nil
+	}
+	for _, name := range []string{"oom_draft", "oom_reports", "crash_reports", "power_draft", "power_reports"} {
+		if err := os.RemoveAll(filepath.Join(sWorkingPath, name)); err != nil {
+			return err
+		}
+	}
+	if sCrashReportSource != "" {
+		if filepath.Base(sCrashReportSource) != sCrashReportSource {
+			return E.New("invalid crash report source")
+		}
+		for _, name := range []string{
+			"CrashReport-" + sCrashReportSource + ".log",
+			"CrashReport-" + sCrashReportSource + ".log.old",
+			"PlatformMetadata-" + sCrashReportSource + ".json",
+		} {
+			if err := os.Remove(filepath.Join(sWorkingPath, name)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func Setup(options *SetupOptions) error {
 	applySetupOptions(options)
-	os.MkdirAll(sWorkingPath, 0o777)
-	os.MkdirAll(sTempPath, 0o777)
-	err := redirectStderr(filepath.Join(sWorkingPath, "CrashReport-"+sCrashReportSource+".log"))
-	savePlatformSnapshot()
-	return err
+	for _, path := range []string{sWorkingPath, sTempPath} {
+		if path != "" {
+			if err := os.MkdirAll(path, 0o700); err != nil {
+				return err
+			}
+		}
+	}
+	// 禁止落盘明文节点配置与诊断报告，升级时清理旧版残留。
+	return cleanupLegacyReports()
 }
 
 func SetLocale(localeID string) error {

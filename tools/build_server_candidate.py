@@ -27,8 +27,8 @@ def build(allow_dirty):
     go = str(local_go) if local_go.is_file() else "go"
     env = dict(os.environ, GOTOOLCHAIN="local", GOWORK="off", CGO_ENABLED="0")
     go_version = subprocess.check_output([go, "version"], env=env, text=True).strip()
-    if not go_version.startswith("go version go1.27.3 "):
-        raise ValueError("Go 1.27.3 is required")
+    if not go_version.startswith("go version go1.27.5 "):
+        raise ValueError("Go 1.27.5 is required")
     version = subprocess.check_output([go, "run", "./cmd/internal/read_tag"], cwd=ROOT, env=env, text=True).strip()
     if version != (ROOT / "VERSION").read_text().strip():
         raise ValueError("Unexpected RayBox version: " + version)

@@ -131,6 +131,56 @@ func raceTestRouter(t *testing.T, transports ...*fakeDNSTransport) *Router {
 	}
 }
 
+type testHTTPSResolver struct{ *fakeDNSTransport }
+
+func (*testHTTPSResolver) Type() string { return C.DNSTypeHTTPS }
+
+func TestDomainResolverHTTPSFallback(t *testing.T) {
+	for _, scenario := range []string{"healthy", "timeout", "negative", "both-down", "canceled", "plaintext"} {
+		t.Run(scenario, func(t *testing.T) {
+			primary := &fakeDNSTransport{tag: "primary", address: netip.MustParseAddr("192.0.2.1")}
+			backup := &fakeDNSTransport{tag: "backup", address: netip.MustParseAddr("192.0.2.2")}
+			local := &fakeDNSTransport{tag: "final"}
+			router := raceTestRouter(t, primary, backup, local)
+			if scenario != "plaintext" {
+				router.transport.(*fakeDNSTransportManager).transports[backup.tag] = &testHTTPSResolver{backup}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			switch scenario {
+			case "timeout":
+				primary.delay = time.Second
+			case "negative":
+				primary.rcode = mDNS.RcodeNameError
+			case "both-down":
+				primary.exchangeErr, backup.exchangeErr = context.DeadlineExceeded, context.DeadlineExceeded
+			case "canceled":
+				cancel()
+				primary.delay = time.Second
+			}
+			addresses, err := router.Lookup(ctx, "edge.example", adapter.DNSQueryOptions{
+				Transport: primary, FallbackServer: backup.tag, Strategy: C.DomainStrategyIPv4Only, Timeout: 300 * time.Millisecond,
+			})
+			require.Zero(t, local.queryCount.Load())
+			switch scenario {
+			case "healthy":
+				require.NoError(t, err)
+				require.Equal(t, []netip.Addr{primary.address}, addresses)
+				require.Zero(t, backup.queryCount.Load())
+			case "negative", "timeout":
+				require.NoError(t, err)
+				require.Equal(t, []netip.Addr{backup.address}, addresses)
+			case "both-down":
+				require.Error(t, err)
+				require.EqualValues(t, 1, backup.queryCount.Load())
+			default:
+				require.Error(t, err)
+				require.Zero(t, backup.queryCount.Load())
+			}
+		})
+	}
+}
+
 func raceTestRules(t *testing.T, rawRules []option.DNSRule) []adapter.DNSRule {
 	rules := make([]adapter.DNSRule, 0, len(rawRules))
 	for _, rawRule := range rawRules {

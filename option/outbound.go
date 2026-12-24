@@ -115,6 +115,7 @@ type AbstractDialerOptions struct {
 }
 
 type _DomainResolveOptions struct {
+	FallbackServer         string                `json:"fallback_server,omitempty" reference:"dns_server"`
 	Server                 string                `json:"server" reference:"dns_server"`
 	Timeout                badoption.Duration    `json:"timeout,omitempty"`
 	Strategy               DomainStrategy        `json:"strategy,omitempty"`
@@ -129,7 +130,7 @@ type DomainResolveOptions _DomainResolveOptions
 func (o DomainResolveOptions) MarshalJSON() ([]byte, error) {
 	if o.Server == "" {
 		return []byte("{}"), nil
-	} else if o.Strategy == DomainStrategy(C.DomainStrategyAsIS) &&
+	} else if o.FallbackServer == "" && o.Strategy == DomainStrategy(C.DomainStrategyAsIS) &&
 		o.Timeout == 0 &&
 		!o.DisableCache &&
 		!o.DisableOptimisticCache &&

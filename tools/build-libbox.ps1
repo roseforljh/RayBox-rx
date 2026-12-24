@@ -11,7 +11,7 @@ if (Test-Path -LiteralPath $localGo -PathType Container) {
 }
 $env:GOTOOLCHAIN = 'local'
 $go = (& go version).Trim()
-if ($LASTEXITCODE -ne 0 -or $go -notmatch '^go version go1\.27\.3 ') { throw "Go 1.27.3 required, found: $go" }
+if ($LASTEXITCODE -ne 0 -or $go -notmatch '^go version go1\.27\.5 ') { throw "Go 1.27.5 required, found: $go" }
 $java = (& java --version 2>&1 | Select-Object -First 1).ToString()
 if ($java -notmatch '^(openjdk|java) 17[. ]') { throw "JDK 17 required, found: $java" }
 $source = & python -I $checker source $root | ConvertFrom-Json

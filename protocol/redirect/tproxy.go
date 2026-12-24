@@ -57,6 +57,7 @@ func NewTProxy(ctx context.Context, router adapter.Router, logger log.ContextLog
 		Filtering:       tun.NATFiltering(options.UDPFiltering),
 		MaxSize:         options.UDPNATMax,
 		InterfaceFinder: networkManager.InterfaceFinder(),
+		Logger:          logger,
 	})
 	tproxy.listener = listener.New(listener.Options{
 		Context:           ctx,

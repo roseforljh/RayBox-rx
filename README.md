@@ -20,7 +20,7 @@ RayBox 内核：单一 Go 模块 `github.com/roseforljh/RayBox-rx`，产品版�
 
 ## 构建
 
-要求 Go 1.27.3（`GOTOOLCHAIN=local`）。
+要求 Go 1.27.5（`GOTOOLCHAIN=local`）。
 
 ```sh
 go build -trimpath -o raybox ./cmd/raybox

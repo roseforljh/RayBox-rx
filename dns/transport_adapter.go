@@ -23,6 +23,9 @@ func NewTransportAdapterWithLocalOptions(transportType string, transportTag stri
 	var dependencies []string
 	if localOptions.DomainResolver != nil && localOptions.DomainResolver.Server != "" {
 		dependencies = append(dependencies, localOptions.DomainResolver.Server)
+		if backup := localOptions.DomainResolver.FallbackServer; backup != "" {
+			dependencies = append(dependencies, backup)
+		}
 	}
 	var references []string
 	if localOptions.Detour != "" {
@@ -40,6 +43,9 @@ func NewTransportAdapterWithRemoteOptions(transportType string, transportTag str
 	var dependencies []string
 	if remoteOptions.DomainResolver != nil && remoteOptions.DomainResolver.Server != "" {
 		dependencies = append(dependencies, remoteOptions.DomainResolver.Server)
+		if backup := remoteOptions.DomainResolver.FallbackServer; backup != "" {
+			dependencies = append(dependencies, backup)
+		}
 	}
 	var references []string
 	if remoteOptions.Detour != "" {

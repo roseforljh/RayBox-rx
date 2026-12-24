@@ -600,3 +600,103 @@ func Test_ServerMaxHeaderBytes(t *testing.T) {
 		t.Fatalf("oversized header status = %d, want 431", resp.StatusCode)
 	}
 }
+
+func Test_DuplicateGETRejectedAndGETUploadAllowed(t *testing.T) {
+	const workers = 8
+	listenPort := tcp.PickPort()
+	cfg := &Config{Path: "/sh"}
+	accepted := make(chan stat.Connection, workers)
+
+	listen, err := ListenXH(t.Context(), net.LocalHostIP, listenPort, &internet.MemoryStreamConfig{
+		ProtocolName:     "splithttp",
+		ProtocolSettings: cfg,
+	}, func(conn stat.Connection) {
+		accepted <- conn
+		go func() {
+			defer conn.Close()
+			io.Copy(io.Discard, conn)
+		}()
+	})
+	common.Must(err)
+	t.Cleanup(func() { listen.Close() })
+
+	client := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 5 * time.Second}}
+	t.Cleanup(client.CloseIdleConnections)
+
+	baseURL := "http://" + net.LocalHostIP.String() + ":" + listenPort.String() + cfg.GetNormalizedPath()
+	sessionID := cfg.GenerateSessionID()
+
+	type result struct {
+		resp *http.Response
+		err  error
+	}
+	start := make(chan struct{})
+	results := make(chan result, workers)
+	for range workers {
+		go func() {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL, nil)
+			if err != nil {
+				results <- result{nil, err}
+				return
+			}
+			cfg.FillStreamRequest(req, sessionID, "")
+			<-start
+			resp, err := client.Do(req)
+			results <- result{resp, err}
+		}()
+	}
+	close(start)
+
+	var winner *http.Response
+	var okCount, forbiddenCount int
+	for range workers {
+		r := <-results
+		common.Must(r.err)
+		switch r.resp.StatusCode {
+		case http.StatusOK:
+			okCount++
+			winner = r.resp
+		case http.StatusForbidden:
+			forbiddenCount++
+			r.resp.Body.Close()
+		default:
+			r.resp.Body.Close()
+			t.Fatalf("unexpected GET status = %d", r.resp.StatusCode)
+		}
+	}
+	if okCount != 1 || forbiddenCount != workers-1 {
+		t.Fatalf("got %d (%d) and %d (%d); want 1 and %d", okCount, http.StatusOK, forbiddenCount, http.StatusForbidden, workers-1)
+	}
+	defer winner.Body.Close()
+
+	// 验证胜出下行 GET 未受重复请求影响。
+	serverConn := <-accepted
+	want := []byte("alive")
+	_, err = serverConn.Write(want)
+	common.Must(err)
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(winner.Body, got); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("winner read = %q, %v; want %q", got, err, want)
+	}
+
+	// 验证同一会话上的 POST 与带 seq 的 GET 上传均不会被误判为重复下行 GET。
+	postReq, err := http.NewRequestWithContext(t.Context(), cfg.GetNormalizedUplinkHTTPMethod(), baseURL, nil)
+	common.Must(err)
+	common.Must(cfg.FillPacketRequest(postReq, sessionID, "0", buf.MultiBuffer{buf.FromBytes([]byte("ping"))}))
+	postResp, err := client.Do(postReq)
+	common.Must(err)
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST status = %d, want %d", postResp.StatusCode, http.StatusOK)
+	}
+
+	getUpReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL, nil)
+	common.Must(err)
+	cfg.FillStreamRequest(getUpReq, sessionID, "1")
+	getUpResp, err := client.Do(getUpReq)
+	common.Must(err)
+	getUpResp.Body.Close()
+	if getUpResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET upload status = %d, want %d", getUpResp.StatusCode, http.StatusOK)
+	}
+}

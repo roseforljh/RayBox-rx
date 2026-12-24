@@ -3,11 +3,13 @@ package mux_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/roseforljh/RayBox-rx/internal/protocol/common"
 	"github.com/roseforljh/RayBox-rx/internal/protocol/common/buf"
 	"github.com/roseforljh/RayBox-rx/internal/protocol/common/mux"
 	"github.com/roseforljh/RayBox-rx/internal/protocol/common/net"
+	"github.com/roseforljh/RayBox-rx/internal/protocol/common/protocol"
 	"github.com/roseforljh/RayBox-rx/internal/protocol/common/session"
 	"github.com/roseforljh/RayBox-rx/internal/protocol/features/routing"
 	"github.com/roseforljh/RayBox-rx/internal/protocol/transport"
@@ -54,6 +56,49 @@ func (d *TestDispatcher) Close() error {
 
 func (*TestDispatcher) Type() interface{} {
 	return routing.DispatcherType()
+}
+
+func TestXUDPCredentialLifetime(t *testing.T) {
+	open := func(owner context.Context, reuse *pipe.Reader) *pipe.Reader {
+		ctx := session.ContextWithInbound(t.Context(), &session.Inbound{UserContext: owner})
+		up, down := newLinkPair()
+		out, peer := newLinkPair()
+		d := &TestDispatcher{OnDispatch: func(context.Context, net.Destination) (*transport.Link, error) { return out, nil }}
+		worker, err := mux.NewServerWorker(ctx, d, up)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { worker.Close() })
+		dest := net.UDPDestination(net.LocalHostIP, 53)
+		writer := mux.NewWriter(1, dest, down.Writer, protocol.TransferTypePacket, [8]byte{1}, nil)
+		packet := buf.FromBytes([]byte("packet"))
+		packet.UDP = &dest
+		if err := writer.WriteMultiBuffer(buf.MultiBuffer{packet}); err != nil {
+			t.Fatal(err)
+		}
+		r := peer.Reader.(*pipe.Reader)
+		if reuse != nil {
+			r = reuse
+		}
+		mb, err := r.ReadMultiBufferTimeout(2 * time.Second)
+		if err != nil || mb.String() != "packet" {
+			t.Fatalf("packet crossed credential boundary: %v", err)
+		}
+		buf.ReleaseMulti(mb)
+		return r
+	}
+	first, revoke := context.WithCancel(t.Context())
+	second, stop := context.WithCancel(t.Context())
+	defer stop()
+	a, b := open(first, nil), open(second, nil)
+	open(first, a) // Reconnect with the same credential and GlobalID on a new mux.
+	revoke()
+	if _, err := a.ReadMultiBufferTimeout(2 * time.Second); err == nil || err == buf.ErrReadTimeout {
+		t.Fatalf("revoked XUDP survived: %v", err)
+	}
+	if _, err := b.ReadMultiBufferTimeout(15 * time.Millisecond); err != buf.ErrReadTimeout {
+		t.Fatalf("other credential interrupted: %v", err)
+	}
 }
 
 func TestRegressionOutboundLeak(t *testing.T) {

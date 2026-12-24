@@ -1292,7 +1292,29 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
 		if options.Strategy == C.DomainStrategyAsIS {
 			options.Strategy = r.defaultDomainStrategy
 		}
-		responseAddrs, err = r.client.Lookup(ctx, transport, domain, options, nil)
+		if options.FallbackServer == "" {
+			responseAddrs, err = r.client.Lookup(ctx, transport, domain, options, nil)
+		} else {
+			backup, found := r.transport.Transport(options.FallbackServer)
+			if !found || backup.Tag() == transport.Tag() || backup.Type() != C.DNSTypeHTTPS {
+				return nil, E.New("invalid fallback HTTPS resolver: ", options.FallbackServer)
+			}
+			// Leave time for the backup even if the primary silently drops packets.
+			budget := options.Timeout
+			if budget == 0 {
+				budget = C.DNSTimeout
+			}
+			ctx, cancel := context.WithTimeout(ctx, budget)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+			primary, stop := context.WithTimeout(ctx, min(1500*time.Millisecond, time.Until(deadline)/2))
+			responseAddrs, err = r.client.Lookup(primary, transport, domain, options, nil)
+			stop()
+			if ctx.Err() == nil && (err != nil || len(responseAddrs) == 0) {
+				options.Transport = backup
+				responseAddrs, err = r.client.Lookup(ctx, backup, domain, options, nil)
+			}
+		}
 	} else if !legacyDNSMode {
 		responseAddrs, err = r.lookupWithRules(ctx, rules, domain, options)
 	} else {

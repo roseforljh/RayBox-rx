@@ -303,6 +303,9 @@ type VisionWriter struct {
 	writeOnceUserUUID  []byte
 	directWriteCounter stats.Counter
 	access             sync.Mutex
+	// 记录跨写未完成的内层 TLS 记录剩余字节数（未知时为 -1）及记录类型。
+	recordRemaining int32
+	recordType      byte
 
 	testseed []uint32
 }
@@ -328,10 +331,14 @@ func NewVisionWriter(writer buf.Writer, trafficState *TrafficState, isUplink boo
 func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	w.access.Lock()
 	defer w.access.Unlock()
+	return w.writeMultiBufferLocked(mb)
+}
 
+func (w *VisionWriter) writeMultiBufferLocked(mb buf.MultiBuffer) error {
 	var isPadding *bool
 	var switchToDirectCopy *bool
 	var spliceReadyInbound *session.Inbound
+	var rest buf.MultiBuffer
 	if w.isUplink {
 		isPadding = &w.trafficState.Outbound.IsPadding
 		switchToDirectCopy = &w.trafficState.Outbound.UplinkWriterDirectCopy
@@ -367,11 +374,25 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		if len(mb) == 1 && mb[0] == nil {
 			mb[0] = XtlsPadding(nil, CommandPaddingContinue, &w.writeOnceUserUUID, true, w.ctx, w.testseed) // we do a long padding to hide vless header
 		} else {
-			isComplete := IsCompleteRecord(mb)
+			// 内层 TLS 记录可能跨越多次写入，因此在本次写入中最后一个完整应用数据记录边界处结束填充，
+			// 其余字节在切换完成后通过 rest 无填充发送。
+			var end int32
+			end, w.recordRemaining, w.recordType = tlsRecordEnd(mb, max(w.recordRemaining, 0), w.recordType)
+			isComplete := w.trafficState.IsTLS && end > 0
+			if isComplete && end < mb.Len() {
+				var head buf.MultiBuffer
+				rest, head = buf.SplitSize(mb, end)
+				if n := head.Len(); n < end {
+					var tail buf.MultiBuffer
+					rest, tail = buf.SplitSize(rest, end-n)
+					head = append(head, tail...)
+				}
+				mb = head
+			}
 			mb = ReshapeMultiBuffer(w.ctx, mb)
 			longPadding := w.trafficState.IsTLS
 			for i, b := range mb {
-				if w.trafficState.IsTLS && b.Len() >= 6 && bytes.Equal(TlsApplicationDataStart, b.BytesTo(3)) && isComplete {
+				if isComplete {
 					if w.trafficState.EnableXtls {
 						*switchToDirectCopy = true
 					}
@@ -403,7 +424,12 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		}
 	}
 	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
+		buf.ReleaseMulti(rest)
 		return err
+	}
+	if !rest.IsEmpty() {
+		// 保持在 w.access 锁内递归调用，既避免死锁也防止并发写入插到切换边界之前。
+		return w.writeMultiBufferLocked(rest)
 	}
 	if spliceReadyInbound != nil && spliceReadyInbound.CanSpliceCopy == 2 {
 		// Enable splice only after this write has completed to avoid racing
@@ -413,58 +439,36 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
-// IsCompleteRecord Is complete tls data record
-func IsCompleteRecord(buffer buf.MultiBuffer) bool {
-	b := make([]byte, buffer.Len())
-	if buffer.Copy(b) != int(buffer.Len()) {
-		panic("impossible bytes allocation")
+// tlsRecordEnd 按 TLS 记录遍历 mb，前 skip 字节用于延续上一次写入未完结的类型为 typ 的记录。
+// 返回最后一个完整应用数据记录的结束偏移（没有或包含握手记录时为 0）、最后一条记录仍缺的字节数
+// （非 TLS 记录或截断在记录头内时为 -1），以及最后一条记录的类型。
+func tlsRecordEnd(mb buf.MultiBuffer, skip int32, typ byte) (end int32, remaining int32, lastType byte) {
+	b := make([]byte, mb.Len())
+	mb.Copy(b)
+	i := int(skip)
+	handshake := skip > 0 && typ == 0x16
+	if skip > 0 && typ == 0x17 && i <= len(b) {
+		end = skip
 	}
-	var headerLen int = 5
-	var recordLen int
-
-	totalLen := len(b)
-	i := 0
-	for i < totalLen {
-		// record header: 0x17 0x3 0x3 + 2 bytes length
-		if headerLen > 0 {
-			data := b[i]
-			i++
-			switch headerLen {
-			case 5:
-				if data != 0x17 {
-					return false
-				}
-			case 4:
-				if data != 0x03 {
-					return false
-				}
-			case 3:
-				if data != 0x03 {
-					return false
-				}
-			case 2:
-				recordLen = int(data) << 8
-			case 1:
-				recordLen = recordLen | int(data)
-			}
-			headerLen--
-		} else if recordLen > 0 {
-			remaining := totalLen - i
-			if remaining < recordLen {
-				return false
-			} else {
-				i += recordLen
-				recordLen = 0
-				headerLen = 5
-			}
-		} else {
-			return false
+	for i+5 <= len(b) {
+		typ = b[i]
+		if typ < 0x14 || typ > 0x17 || b[i+1] != 0x03 {
+			return 0, -1, 0
 		}
+		handshake = handshake || typ == 0x16
+		next := i + 5 + (int(b[i+3])<<8 | int(b[i+4]))
+		if typ == 0x17 && next <= len(b) {
+			end = int32(next)
+		}
+		i = next
 	}
-	if headerLen == 5 && recordLen == 0 {
-		return true
+	if handshake {
+		end = 0
 	}
-	return false
+	if i < len(b) {
+		return end, -1, 0
+	}
+	return end, int32(i - len(b)), typ
 }
 
 // ReshapeMultiBuffer prepare multi buffer for padding structure (max 21 bytes)

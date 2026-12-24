@@ -3,7 +3,6 @@ package mux
 import (
 	"context"
 	"io"
-	"runtime"
 	"sync"
 	"time"
 
@@ -77,7 +76,10 @@ func (m *SessionManager) Allocate(Strategy *ClientStrategy, input buf.Reader, ou
 func (m *SessionManager) Add(s *Session) bool {
 	m.Lock()
 	defer m.Unlock()
+	return m.addLocked(s)
+}
 
+func (m *SessionManager) addLocked(s *Session) bool {
 	if m.closed {
 		return false
 	}
@@ -165,6 +167,7 @@ type Session struct {
 	closed       bool
 	done         *done.Instance
 	XUDP         *XUDP
+	readerDone   chan struct{}
 }
 
 // Close closes all resources associated with this session.
@@ -185,14 +188,10 @@ func (s *Session) Close(locked bool) error {
 		common.Interrupt(s.input)
 		common.Close(s.output)
 	} else {
-		// Stop existing handle(), then trigger writer.Close().
-		// Note that s.output may be dispatcher.SizeStatWriter.
+		// A reconnect must observe readerDone before reusing the pipe.
 		s.input.(*pipe.Reader).ReturnAnError(io.EOF)
-		runtime.Gosched()
-		// If the error set by ReturnAnError still exists, clear it.
-		s.input.(*pipe.Reader).Recover()
 		XUDPManager.Lock()
-		if s.XUDP.Status == Active {
+		if s.XUDP.Status == Active && s.XUDP.Mux == s && XUDPManager.Map[s.XUDP.xudpKey] == s.XUDP {
 			s.XUDP.Expire = time.Now().Add(time.Minute)
 			s.XUDP.Status = Expiring
 			s.XUDP.scheduleExpire()
@@ -218,17 +217,43 @@ const (
 	Expiring     = 2
 )
 
-type XUDP struct {
+type xudpKey struct {
 	GlobalID [8]byte
-	Status   uint64
-	Expire   time.Time
-	Mux      *Session
-	timer    *time.Timer
+	owner    <-chan struct{}
+}
+
+type XUDP struct {
+	xudpKey
+	stopRevoke func() bool
+	Status     uint64
+	Expire     time.Time
+	Mux        *Session
+	timer      *time.Timer
 }
 
 func (x *XUDP) Interrupt() {
 	common.Interrupt(x.Mux.input)
 	common.Close(x.Mux.output)
+}
+
+// Called with the manager locked, just like scheduleExpire.
+func (x *XUDP) activate(owner context.Context, s *Session) {
+	x.Mux, x.Status = s, Active
+	if owner == nil || x.stopRevoke != nil {
+		return
+	}
+	x.stopRevoke = context.AfterFunc(owner, func() {
+		XUDPManager.Lock()
+		defer XUDPManager.Unlock()
+		if XUDPManager.Map[x.xudpKey] != x {
+			return
+		}
+		delete(XUDPManager.Map, x.xudpKey)
+		if x.timer != nil {
+			x.timer.Stop()
+		}
+		x.Interrupt()
+	})
 }
 
 func (x *XUDP) scheduleExpire() {
@@ -238,22 +263,25 @@ func (x *XUDP) scheduleExpire() {
 	x.timer = time.AfterFunc(time.Until(x.Expire), func() {
 		XUDPManager.Lock()
 		defer XUDPManager.Unlock()
-		if XUDPManager.Map[x.GlobalID] != x || x.Status != Expiring {
+		if XUDPManager.Map[x.xudpKey] != x || x.Status != Expiring {
 			return
 		}
 		if remaining := time.Until(x.Expire); remaining > 0 {
-			x.timer = time.AfterFunc(remaining, func() { x.scheduleExpire() })
+			x.scheduleExpire()
 			return
 		}
+		if x.stopRevoke != nil {
+			x.stopRevoke()
+		}
 		x.Interrupt()
-		delete(XUDPManager.Map, x.GlobalID)
+		delete(XUDPManager.Map, x.xudpKey)
 		errors.LogDebug(context.Background(), "XUDP del ", x.GlobalID)
 	})
 }
 
 var XUDPManager = struct {
 	sync.Mutex
-	Map map[[8]byte]*XUDP
+	Map map[xudpKey]*XUDP
 }{
-	Map: make(map[[8]byte]*XUDP),
+	Map: make(map[xudpKey]*XUDP),
 }
