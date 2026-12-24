@@ -113,18 +113,12 @@ def client_config(template, host):
     only_keys(outbound, {"protocol", "settings", "streamSettings", "tag"}, "outbound")
     require(outbound.get("protocol") == "vless", "VLESS only")
     settings = outbound.get("settings")
-    only_keys(settings, {"vnext"}, "VLESS settings")
-    require(isinstance(settings.get("vnext"), list) and len(settings["vnext"]) == 1,
-            "one vnext required")
-    peer = settings["vnext"][0]
-    only_keys(peer, {"address", "port", "users"}, "vnext")
-    require(type(peer.get("port")) is int and 1 <= peer["port"] <= 65535, "invalid entry port")
-    require(isinstance(peer.get("users"), list) and len(peer["users"]) == 1, "one user required")
-    user = peer["users"][0]
-    only_keys(user, {"id", "encryption", "flow", "level", "email"}, "VLESS user")
-    uuid.UUID(user["id"])
-    require(user.get("encryption") == "none" and not user.get("flow"),
+    only_keys(settings, {"address", "port", "id", "encryption", "flow", "level", "email"}, "VLESS settings")
+    require(type(settings.get("port")) is int and 1 <= settings["port"] <= 65535, "invalid entry port")
+    uuid.UUID(settings["id"])
+    require(settings.get("encryption") == "none" and not settings.get("flow"),
             "plain VLESS identity without extra flow required")
+    peer = settings
     stream = outbound.get("streamSettings")
     only_keys(stream, {"network", "security", "tlsSettings", "xhttpSettings"}, "stream")
     require(stream.get("network") == "xhttp" and stream.get("security") == "tls",
@@ -456,7 +450,7 @@ def probe(directory, config, ip, entry_port, spec, budget, binary, curl):
         config["inbounds"][0]["settings"]["accounts"] = [account]
         socks_port = unused_port()
         config["inbounds"][0]["port"] = socks_port
-        peer = config["outbounds"][0]["settings"]["vnext"][0]
+        peer = config["outbounds"][0]["settings"]
         peer["port"] = gate.server_address[1]
         write_json(directory / "client.json", config)
         with (directory / "client-stderr.txt").open("x") as client_log, \
@@ -571,9 +565,9 @@ def self_test():
             "url": "http://127.0.0.1:18090/check.bin", "sha256": "a" * 64,
             "request_timeout_s": 8, "total_timeout_s": 30, "max_requests": 1,
             "max_connections": 4, "per_ip_connections": 2, "fast_MB_s": 1}
-    template = {"outbounds": [{"protocol": "vless", "settings": {"vnext": [{
+    template = {"outbounds": [{"protocol": "vless", "settings": {
         "address": "entry.example.com", "port": 443,
-        "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]},
+        "id": "00000000-0000-4000-8000-000000000001", "encryption": "none"},
         "streamSettings": {"network": "xhttp", "security": "tls", "tlsSettings": {
             "serverName": spec["host"], "fingerprint": "unsafe", "alpn": ["h2"]},
             "xhttpSettings": {"host": spec["host"], "path": "/private-path", "mode": "packet-up",

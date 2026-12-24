@@ -128,7 +128,7 @@ func outboundRemoteIsDomain(raw json.RawMessage) bool {
 				return value
 			}
 		}
-		for _, key := range []string{"settings", "vnext", "servers"} {
+		for _, key := range []string{"settings", "servers"} {
 			if nested, ok := object[key]; ok {
 				var list []json.RawMessage
 				if json.Unmarshal(nested, &list) == nil && len(list) > 0 {

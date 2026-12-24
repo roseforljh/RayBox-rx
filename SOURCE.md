@@ -12,7 +12,7 @@ RayBox-rx 是单一 Go 模块 `github.com/roseforljh/RayBox-rx`。现有代码�
 
 ## Xray v26.12.22 / sing-box v1.14.11 选择性跟进
 
-- 保留上表导入基线、`vnext` 配置、RX/OOB、PacketDown、H2 和本地 uTLS。同步连接关闭、XHTTP、Vision 跨写记录、休眠后 0-RTT 票据过期等修复，未切换整套上游配置格式。
+- 保留上表导入基线、RX/OOB、PacketDown、H2 和本地 uTLS；VLESS/VMess 出站配置已移除旧 `vnext` 嵌套兼容，统一采用上游扁平写法。同步连接关闭、XHTTP、Vision 跨写记录、休眠后 0-RTT 票据过期等修复。
 - VLESS 入站按认证用户实例管理生命周期。`api rmu` 取消相应会话；XUDP 仅在同一代凭据下复用，关闭入站同时取消无邮箱基础用户。共享凭据的全部连接属于同一撤销范围。
 - 运行层同步 DNS/FakeIP、TLS、规则集、进程查询和资源回收修复。构建工具链为 Go 1.27.5；`sing` 锁定 `7151e5119da6`、`sing-quic` 锁定 `4e091c605615`、`sagernet/quic-go` 锁定 `v0.61.0-sing-box-mod.16`。下方历史记录不是当前依赖清单，以 `go.mod` 和 `go.sum` 为准。
 

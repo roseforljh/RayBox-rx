@@ -20,41 +20,6 @@ func TestVLessOutbound(t *testing.T) {
 	runMultiTestCase(t, []TestCase{
 		{
 			Input: `{
-				"vnext": [{
-					"address": "example.com",
-					"port": 443,
-					"users": [
-						{
-							"id": "27848739-7e62-4138-9fd3-098a63964b6b",
-							"flow": "xtls-rprx-vision-udp443",
-							"encryption": "none",
-							"level": 0
-						}
-					]
-				}]
-			}`,
-			Parser: loadJSON(creator),
-			Output: &outbound.Config{
-				Vnext: &protocol.ServerEndpoint{
-					Address: &net.IPOrDomain{
-						Address: &net.IPOrDomain_Domain{
-							Domain: "example.com",
-						},
-					},
-					Port: 443,
-					User: &protocol.User{
-						Account: serial.ToTypedMessage(&vless.Account{
-							Id:         "27848739-7e62-4138-9fd3-098a63964b6b",
-							Flow:       "xtls-rprx-vision-udp443",
-							Encryption: "none",
-						}),
-						Level: 0,
-					},
-				},
-			},
-		},
-		{
-			Input: `{
 				"address": "example.com",
 				"port": 443,
 				"id": "27848739-7e62-4138-9fd3-098a63964b6b",
@@ -83,6 +48,22 @@ func TestVLessOutbound(t *testing.T) {
 			},
 		},
 	})
+}
+
+func TestVLessOutboundRejectsLegacyVnext(t *testing.T) {
+	_, err := loadJSON(func() Buildable { return new(VLessOutboundConfig) })(`{
+		"vnext": [{
+			"address": "example.com",
+			"port": 443,
+			"users": [{
+				"id": "27848739-7e62-4138-9fd3-098a63964b6b",
+				"encryption": "none"
+			}]
+		}]
+	}`)
+	if err == nil {
+		t.Fatal("expected legacy vnext VLESS config to fail")
+	}
 }
 
 func TestVLessInbound(t *testing.T) {

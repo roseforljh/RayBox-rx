@@ -29,7 +29,7 @@ func TestMixedWebSocketShortResponse(t *testing.T) {
 	}
 	ws, p := freePort(), freePort()
 	ctx := include.Context(context.Background())
-	raw := fmt.Sprintf(`{"log":{"level":"debug"},"inbounds":[{"type":"mixed","tag":"mixed","listen":"127.0.0.1","listen_port":%d},{"type":"vless","tag":"server","listen":"127.0.0.1","listen_port":%d,"users":[{"uuid":"11111111-1111-4111-8111-111111111111"}],"transport":{"type":"ws","path":"/test"}}],"outbounds":[{"type":"xray","tag":"client","outbound":{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"11111111-1111-4111-8111-111111111111","encryption":"none"}]}]},"streamSettings":{"network":"ws","wsSettings":{"path":"/test"}}}},{"type":"direct","tag":"direct"}],"route":{"rules":[{"inbound":"server","outbound":"direct"},{"inbound":"mixed","outbound":"client"}]}}`, p, ws, ws)
+	raw := fmt.Sprintf(`{"log":{"level":"debug"},"inbounds":[{"type":"mixed","tag":"mixed","listen":"127.0.0.1","listen_port":%d},{"type":"vless","tag":"server","listen":"127.0.0.1","listen_port":%d,"users":[{"uuid":"11111111-1111-4111-8111-111111111111"}],"transport":{"type":"ws","path":"/test"}}],"outbounds":[{"type":"xray","tag":"client","outbound":{"protocol":"vless","settings":{"address":"127.0.0.1","port":%d,"id":"11111111-1111-4111-8111-111111111111","encryption":"none"},"streamSettings":{"network":"ws","wsSettings":{"path":"/test"}}}},{"type":"direct","tag":"direct"}],"route":{"rules":[{"inbound":"server","outbound":"direct"},{"inbound":"mixed","outbound":"client"}]}}`, p, ws, ws)
 	var config option.Options
 	if err := json.UnmarshalContext(ctx, []byte(raw), &config); err != nil {
 		t.Fatal(err)

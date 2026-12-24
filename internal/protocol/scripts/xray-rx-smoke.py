@@ -190,10 +190,10 @@ def configurations(server_port, proxy_port, socks_port, origin_port, identity):
         }],
         "outbounds": [{
             "protocol": "vless",
-            "settings": {"vnext": [{
+            "settings": {
                 "address": "127.0.0.1", "port": proxy_port,
-                "users": [{"id": identity, "encryption": "none"}],
-            }]},
+                "id": identity, "encryption": "none",
+            },
             "streamSettings": stream,
         }],
     }
